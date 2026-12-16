@@ -61,6 +61,15 @@ cp .env.example .env
 
 ---
 
+## 멀티 리눅스 배포판 CI 검증 (GitHub Actions)
+
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml)에서 `main` 대상 PR 및 푸시마다 아래 2계층 자동 검증을 수행합니다.
+
+1. **멀티 리눅스 배포판 매트릭스 (`linux-distro-matrix`)**: **Ubuntu 22.04 LTS**, **Ubuntu 24.04 LTS**, **Debian 12 (Bookworm)**, **Kali Linux (Rolling)**, **Rocky Linux 9 (RHEL 9)** 공식 컨테이너에서 셸 스크립트 구문·네이티브 OpenSSL ECDSA P-256 TLS 인증서 생성·GNU `tar` 제로키 백업·Solidity `0.8.28` 컴파일·TypeScript 타입체크·113항목 정적 보안 감사·단위/거버넌스/레드팀/75회 퍼징 전수 실행
+2. **라이브 4노드 Besu QBFT + HA/BFT E2E (`live-besu-e2e-linux`)**: Ubuntu 22.04 / 24.04 호스트에서 원클릭 부트스트랩, 비루트 Linux 권한 호환성, 8/8 라이브 E2E(Primary `validator-1` 중단 HA/BFT 장애조치 포함), Rocky 9/Kali 라이브 TLS 1.3·RPC 연동, CLI 데모, 실시간 보안 모니터·GC·백업, `DEPLOY_MODE=prod` 제로 테스트 계정 제네시스 검증
+
+---
+
 ## 실서비스 투입 전 최종 운영 권고
 
 - 본 저장소는 로컬/단일 호스트 자동 실행을 위해 Docker Compose를 사용합니다. 실제 프로덕션에서는 4대 이상의 Validator를 **서로 다른 물리 서버 / 가용영역(AZ) / 참여 기관**으로 분산 배치하고, Validator 키는 KMS/HSM(HashiCorp Vault, AWS KMS 등)에 보관하며, Nginx 앞단에 공인 TLS(HTTPS/WSS) 인증서를 적용하십시오.
