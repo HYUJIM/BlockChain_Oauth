@@ -1,0 +1,72 @@
+{
+  "title": "On-Chain OAuth 2.0 & Hyperledger Besu QBFT Operations",
+  "uid": "oauth2-besu-qbft",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "5s",
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "QBFT Finalized Block Height",
+      "gridPos": { "h": 5, "w": 6, "x": 0, "y": 0 },
+      "targets": [{ "expr": "max(ethereum_blockchain_height)", "legendFormat": "Block" }]
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Active Besu P2P Peers (Min)",
+      "gridPos": { "h": 5, "w": 6, "x": 6, "y": 0 },
+      "targets": [{ "expr": "min(besu_peers_connected_total)", "legendFormat": "Peers" }]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "OAuth Server Paused (0=OK, 1=PAUSED)",
+      "gridPos": { "h": 5, "w": 6, "x": 12, "y": 0 },
+      "targets": [{ "expr": "oauth_server_paused", "legendFormat": "Paused" }]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "RFC 9700 Refresh Token Breaches",
+      "gridPos": { "h": 5, "w": 6, "x": 18, "y": 0 },
+      "targets": [{ "expr": "oauth_refresh_breaches_total", "legendFormat": "Breaches" }]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Besu QBFT Block Height by Validator",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 5 },
+      "targets": [{ "expr": "ethereum_blockchain_height", "legendFormat": "{{instance}}" }]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "OAuth Tokens Issued vs Revoked vs Pruned (GC)",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 5 },
+      "targets": [
+        { "expr": "oauth_tokens_issued_total", "legendFormat": "Issued" },
+        { "expr": "oauth_tokens_revoked_total", "legendFormat": "Revoked" },
+        { "expr": "oauth_pruned_records_total", "legendFormat": "Pruned (GC)" }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Besu JVM Heap Usage (Bytes)",
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 13 },
+      "targets": [{ "expr": "jvm_memory_used_bytes{area=\"heap\"}", "legendFormat": "{{instance}}" }]
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Governance Actions & Security Alerts",
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 13 },
+      "targets": [
+        { "expr": "oauth_governance_events_total", "legendFormat": "Governance" },
+        { "expr": "oauth_security_alerts_total", "legendFormat": "Security Alerts" }
+      ]
+    }
+  ]
+}

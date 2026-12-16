@@ -1,0 +1,23 @@
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+scrape_configs:
+  - job_name: "besu-qbft-validators"
+    metrics_path: /metrics
+    static_configs:
+      - targets:
+          - "172.28.0.11:9545"
+          - "172.28.0.12:9545"
+          - "172.28.0.13:9545"
+          - "172.28.0.14:9545"
+        labels:
+          cluster: "besu-qbft-oauth2"
+
+  - job_name: "oauth-security-monitor"
+    metrics_path: /metrics
+    static_configs:
+      - targets:
+          - "host.docker.internal:9100"
+        labels:
+          service: "onchain-oauth2-monitor"
