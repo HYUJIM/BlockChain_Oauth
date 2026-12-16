@@ -1,0 +1,261 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <title>Production On-Chain OAuth 2.0 Console — Hyperledger Besu QBFT</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <div class="brand-block">
+        <h1>Production On-Chain OAuth 2.0 Console (v2.0 · Strict CSP)</h1>
+        <p>Hyperledger Besu QBFT · HTTPS/TLS · Web Crypto AES-256-GCM · UUPS + Multisig + Timelock</p>
+      </div>
+      <form id="rpc-connect-form" class="rpc-form" aria-labelledby="rpc-url-label">
+        <div class="field">
+          <label id="rpc-url-label" for="rpc-url">HA RPC Gateway URL</label>
+          <input type="url" id="rpc-url" name="rpcUrl" class="mono" value="http://127.0.0.1:8545" autocorrect="off" autocapitalize="none" spellcheck="false" required>
+        </div>
+        <button type="submit" class="primary">RPC 연결</button>
+      </form>
+    </div>
+  </header>
+
+  <main class="container">
+    <div id="live-status" class="status-banner" role="status" aria-live="polite">
+      Besu QBFT RPC Gateway에 연결 중...
+    </div>
+
+    <section class="wallet-bar" aria-label="서명자 지갑 연결">
+      <div>
+        <div class="stat-label">활성 서명자 (Resource Owner / Client Signer)</div>
+        <div id="signer-status" class="stat-value small-val">연결된 지갑 없음 — MetaMask 연결 또는 임시 0-ETH 세션 지갑을 생성하세요.</div>
+      </div>
+      <div class="btn-row no-margin">
+        <button type="button" id="btn-connect-eip1193" class="primary">MetaMask / EIP-1193 지갑 연결</button>
+        <button type="button" id="btn-gen-ephemeral" class="ok">임시 0-ETH 세션 지갑 생성 (RAM 전용)</button>
+      </div>
+      <details class="manual-wallet full-width">
+        <summary>고급: 수동 테스트 개인키 입력 (메모리 전용 · 파일/스토리지 저장 안 함)</summary>
+        <form id="form-manual-key" class="manual-form">
+          <div class="field field-grow">
+            <label for="manual-pk">Private Key (0x... — 로컬 테스트/클라이언트 키 전용)</label>
+            <input type="password" id="manual-pk" name="pk" class="mono" autocomplete="off" placeholder="0x..." required>
+          </div>
+          <button type="submit">메모리 서명자 적용</button>
+        </form>
+      </details>
+    </section>
+
+    <section aria-label="네트워크 및 보안 상태" class="metrics-grid">
+      <div class="stat-card">
+        <div class="stat-label">네트워크 / HA 게이트웨이</div>
+        <div class="stat-value" id="stat-health">연결 대기</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">Chain ID / 암호화 컨텍스트</div>
+        <div class="stat-value" id="stat-chain">-</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">최신 블록 (2s Finality)</div>
+        <div class="stat-value" id="stat-block">-</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">P2P 피어 / Validators</div>
+        <div class="stat-value" id="stat-peers">-</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">거버넌스 (Timelock)</div>
+        <div class="stat-value small-val" id="stat-gov">-</div>
+      </div>
+    </section>
+
+    <nav class="tabs" role="tablist" aria-label="OAuth 2.0 기능 선택">
+      <button type="button" role="tab" id="tab-btn-g1" aria-selected="true" aria-controls="panel-g1">1. Auth Code + PKCE</button>
+      <button type="button" role="tab" id="tab-btn-g2" aria-selected="false" aria-controls="panel-g2">2. Client Credentials (M2M)</button>
+      <button type="button" role="tab" id="tab-btn-g3" aria-selected="false" aria-controls="panel-g3">3. Refresh &amp; 탈취 탐지</button>
+      <button type="button" role="tab" id="tab-btn-g4" aria-selected="false" aria-controls="panel-g4">4. Privacy Device Flow</button>
+      <button type="button" role="tab" id="tab-btn-vault" aria-selected="false" aria-controls="panel-vault">5. AES-256-GCM Vault &amp; GDPR</button>
+      <button type="button" role="tab" id="tab-btn-gov" aria-selected="false" aria-controls="panel-gov">6. 거버넌스 / UUPS / GC</button>
+    </nav>
+
+    <div class="workspace-grid">
+      <div>
+        <section id="panel-g1" class="panel" role="tabpanel" aria-labelledby="tab-btn-g1">
+          <h2>Grant 1: Authorization Code + Mandatory PKCE (S256)</h2>
+          <p class="panel-desc">연결된 지갑으로 Public Client 인가를 승인하고, Ephemeral DPoP 키(cnfKey)로 EVM SHA-256 PKCE 교환을 수행합니다.</p>
+          <form id="form-g1" aria-labelledby="tab-btn-g1">
+            <fieldset>
+              <legend>인가 방식</legend>
+              <div class="check-grid">
+                <div class="check-item">
+                  <input type="radio" id="g1-mode-direct" name="g1Mode" value="direct" checked>
+                  <label for="g1-mode-direct">직접 온체인 승인 (authorize, Zero-Gas)</label>
+                </div>
+                <div class="check-item">
+                  <input type="radio" id="g1-mode-eip712" name="g1Mode" value="eip712">
+                  <label for="g1-mode-eip712">EIP-712 서명 위임 (authorizeWithSig)</label>
+                </div>
+              </div>
+            </fieldset>
+            <fieldset>
+              <legend>요청할 OAuth 2.0 Scopes</legend>
+              <div class="check-grid">
+                <div class="check-item"><input type="checkbox" id="sc-profile" name="g1Scope" value="profile:read" checked><label for="sc-profile">profile:read</label></div>
+                <div class="check-item"><input type="checkbox" id="sc-vread" name="g1Scope" value="vault:read" checked><label for="sc-vread">vault:read</label></div>
+                <div class="check-item"><input type="checkbox" id="sc-vwrite" name="g1Scope" value="vault:write" checked><label for="sc-vwrite">vault:write</label></div>
+                <div class="check-item"><input type="checkbox" id="sc-offline" name="g1Scope" value="offline_access" checked><label for="sc-offline">offline_access</label></div>
+              </div>
+            </fieldset>
+            <div class="field">
+              <label for="g1-verifier">PKCE code_verifier (RFC 7636: 43~128 chars)</label>
+              <input type="text" id="g1-verifier" name="verifier" class="mono" autocorrect="off" autocapitalize="none" spellcheck="false" required>
+            </div>
+            <div class="field">
+              <label for="g1-challenge">PKCE code_challenge = SHA-256(code_verifier)</label>
+              <input type="text" id="g1-challenge" name="challenge" class="mono" readonly>
+            </div>
+            <div class="btn-row">
+              <button type="button" id="btn-g1-pkce">새 PKCE 쌍 생성</button>
+              <button type="submit" class="primary">Step 1: 현재 지갑으로 인가 승인</button>
+              <button type="button" id="btn-g1-exchange" class="ok" disabled>Step 2: Ephemeral cnfKey로 PKCE 교환</button>
+            </div>
+          </form>
+          <div id="g1-output" class="kv-box">지갑을 연결한 뒤 Step 1을 실행하세요.</div>
+        </section>
+
+        <section id="panel-g2" class="panel" role="tabpanel" aria-labelledby="tab-btn-g2" hidden>
+          <h2>Grant 2: Client Credentials Grant (M2M)</h2>
+          <p class="panel-desc">Confidential Client의 등록된 authKey 지갑으로 M2M Access Token을 발급받고 온체인 메트릭을 기록합니다.</p>
+          <form id="form-g2" aria-labelledby="tab-btn-g2">
+            <div class="field">
+              <label for="g2-metric-name">메트릭 이름</label>
+              <input type="text" id="g2-metric-name" name="metricName" value="prod_qbft_m2m_check" autocorrect="off" autocapitalize="none" spellcheck="false" required>
+            </div>
+            <div class="field">
+              <label for="g2-metric-val">메트릭 값</label>
+              <input type="number" id="g2-metric-val" name="metricVal" value="200" min="0" required>
+            </div>
+            <div class="btn-row">
+              <button type="submit" class="primary">Step 1: M2M 토큰 발급 (현재 지갑)</button>
+              <button type="button" id="btn-g2-record" class="ok" disabled>Step 2: 온체인 메트릭 기록</button>
+              <button type="button" id="btn-g2-list">저장된 메트릭 조회</button>
+            </div>
+          </form>
+          <div id="g2-output" class="kv-box">Confidential Client의 authKey 지갑 연결 후 실행하세요.</div>
+        </section>
+
+        <section id="panel-g3" class="panel" role="tabpanel" aria-labelledby="tab-btn-g3" hidden>
+          <h2>Grant 3: Refresh Token Rotation &amp; RFC 9700 재사용 탐지</h2>
+          <p class="panel-desc">1회용 Refresh Token을 회전하고, 소비된 이전 RT 재제출 시 No-Revert 패밀리 영구 폐기를 실증합니다.</p>
+          <form id="form-g3" aria-labelledby="tab-btn-g3">
+            <div class="field">
+              <label for="g3-rt">현재 Refresh Token ID</label>
+              <input type="text" id="g3-rt" name="refreshTokenId" class="mono" autocorrect="off" autocapitalize="none" spellcheck="false" required>
+            </div>
+            <fieldset>
+              <legend>갱신 시 스코프 축소</legend>
+              <div class="check-grid">
+                <div class="check-item"><input type="checkbox" id="g3-narrow-profile" name="g3Scope" value="profile:read" checked><label for="g3-narrow-profile">profile:read</label></div>
+                <div class="check-item"><input type="checkbox" id="g3-narrow-offline" name="g3Scope" value="offline_access" checked><label for="g3-narrow-offline">offline_access</label></div>
+              </div>
+            </fieldset>
+            <div class="btn-row">
+              <button type="submit" class="primary">Step 1: Refresh Token 회전</button>
+              <button type="button" id="btn-g3-attack" class="danger" disabled>Step 2: [공격] 소비된 이전 RT 재사용</button>
+            </div>
+          </form>
+          <div id="g3-output" class="kv-box">Grant 1(offline_access 포함) 실행 후 자동 연동됩니다.</div>
+        </section>
+
+        <section id="panel-g4" class="panel" role="tabpanel" aria-labelledby="tab-btn-g4" hidden>
+          <h2>Grant 4: Privacy-Hardened Device Flow (RFC 8628 — Hash-Only)</h2>
+          <p class="panel-desc">0-ETH IoT 기기가 userCode의 해시만 온체인 등록하고, 승인 시 clientId·scopesHash를 명시 검증합니다.</p>
+          <div class="btn-row">
+            <button type="button" id="btn-g4-req" class="primary">Step 1: 0-ETH IoT 기기 Hash-Only 요청</button>
+            <button type="button" id="btn-g4-approve" class="ok" disabled>Step 2A: 현재 지갑으로 승인 (Anti-Phishing)</button>
+            <button type="button" id="btn-g4-deny" class="danger" disabled>Step 2B: 거부 (denyDeviceCode)</button>
+            <button type="button" id="btn-g4-exchange" class="primary" disabled>Step 3: IoT 기기 토큰 교환</button>
+          </div>
+          <div id="g4-usercode" class="user-code-banner" hidden>----</div>
+          <div id="g4-output" class="kv-box">Step 1 버튼으로 Hash-Only Device Flow를 시작하세요.</div>
+        </section>
+
+        <section id="panel-vault" class="panel" role="tabpanel" aria-labelledby="tab-btn-vault" hidden>
+          <h2>Web Crypto AES-256-GCM Encrypted Vault, Introspect, 폐기 &amp; GDPR 삭제</h2>
+          <p class="panel-desc">
+            HTTPS Secure Context에서 브라우저 표준 <strong>Web Crypto PBKDF2 + AES-256-GCM (96-bit IV + 128-bit AuthTag)</strong>으로
+            클라이언트 암호화 후 전송하거나, 엄격한 GDPR 환경에서는 <strong>Commitment-Only(온체인 암호문 0바이트)</strong> 모드를 선택할 수 있습니다.
+          </p>
+          <form id="form-vault" aria-labelledby="tab-btn-vault">
+            <div class="field">
+              <label for="vault-token">Access Token ID</label>
+              <input type="text" id="vault-token" name="tokenId" class="mono" autocorrect="off" autocapitalize="none" spellcheck="false" required>
+            </div>
+            <fieldset>
+              <legend>온체인 저장 프라이버시 모드</legend>
+              <div class="check-grid">
+                <div class="check-item">
+                  <input type="radio" id="vault-mode-aes" name="vaultPrivacyMode" value="aes-gcm" checked>
+                  <label for="vault-mode-aes">Web Crypto AES-256-GCM 암호문 + 해시 커밋먼트</label>
+                </div>
+                <div class="check-item">
+                  <input type="radio" id="vault-mode-commit" name="vaultPrivacyMode" value="commitment-only">
+                  <label for="vault-mode-commit">엄격 GDPR Commitment-Only (오프체인 URI 포인터만 온체인 저장)</label>
+                </div>
+              </div>
+            </fieldset>
+            <div class="field">
+              <label for="vault-passphrase">클라이언트 암호화 패스프레이즈 (PBKDF2 210,000 iterations → AES-256-GCM 키 파생)</label>
+              <input type="password" id="vault-passphrase" name="passphrase" autocomplete="off" value="my-local-vault-passphrase-2026" required>
+            </div>
+            <div class="field">
+              <label for="vault-plaintext">저장할 평문 데이터 (브라우저 내에서 암호화/해시 후 전송)</label>
+              <input type="text" id="vault-plaintext" name="plaintext" value="Confidential AES-256-GCM OAuth 2.0 record">
+            </div>
+            <div class="btn-row">
+              <button type="submit" class="primary">Zero-Gas Introspect (RFC 7662)</button>
+              <button type="button" id="btn-vault-init-profile">내 프로필 커밋먼트 등록</button>
+              <button type="button" id="btn-vault-profile" class="ok">프로필 커밋먼트 조회</button>
+              <button type="button" id="btn-vault-write" class="ok">암호화 / 커밋 위임 기록</button>
+              <button type="button" id="btn-vault-entries">조회 및 복호화 검증</button>
+            </div>
+            <div class="btn-row">
+              <button type="button" id="btn-vault-attacker" class="danger">[공격] 제3자 지갑으로 탈취 토큰 접근</button>
+              <button type="button" id="btn-vault-revoke" class="danger">즉시 토큰 폐기 (RFC 7009)</button>
+              <button type="button" id="btn-vault-gdpr" class="danger">GDPR 데이터 삭제 (eraseOwnData)</button>
+            </div>
+          </form>
+          <div id="vault-output" class="kv-box">Access Token을 발급하면 자동 채워집니다.</div>
+        </section>
+
+        <section id="panel-gov" class="panel" role="tabpanel" aria-labelledby="tab-btn-gov" hidden>
+          <h2>거버넌스 (Multisig + Timelock), UUPS 프록시 &amp; 스토리지 GC</h2>
+          <p class="panel-desc">Deployer EOA 권한 포기, ADMIN RPC 차단, UUPS 버전, 무허가 Storage Pruning을 실시간 확인합니다.</p>
+          <div class="btn-row">
+            <button type="button" id="btn-gov-refresh" class="primary">온체인 거버넌스/메타데이터 검증</button>
+            <button type="button" id="btn-gov-prune" class="ok">만료/소비된 최근 코드·토큰 스토리지 정리 (GC)</button>
+          </div>
+          <div id="gov-output" class="kv-box">로딩 중...</div>
+        </section>
+      </div>
+
+      <aside class="panel" aria-label="실시간 온체인 트랜잭션 로그">
+        <div class="panel-header-row">
+          <h2 class="no-margin">실시간 온체인 실행 로그</h2>
+          <button type="button" id="btn-clear-log" class="compact">지우기</button>
+        </div>
+        <p class="panel-desc">Nginx HA RPC Gateway를 통해 Besu QBFT로 직접 전송됩니다.</p>
+        <div id="activity-log" class="log-list" aria-live="polite"></div>
+      </aside>
+    </div>
+  </main>
+
+  <script src="../node_modules/ethers/dist/ethers.umd.min.js"></script>
+  <script src="./deployment.js"></script>
+  <script src="./app.js"></script>
+</body>
+</html>
