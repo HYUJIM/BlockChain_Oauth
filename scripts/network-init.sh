@@ -43,9 +43,28 @@ if [[ "$DEPLOY_MODE" != "dev" && "$DEPLOY_MODE" != "prod" ]]; then
   exit 1
 fi
 
+safe_rm_dir() {
+  local target="$1"
+  [[ -e "$target" ]] || return 0
+  if ! rm -rf "$target" 2>/dev/null; then
+    # On non-root Linux hosts (e.g. GitHub Actions runner UID 1001, Ubuntu/Kali/Rocky),
+    # Besu's entrypoint chowns validator data directories to UID 1000 (`besu`).
+    # Clean them cleanly via a short-lived root container when host rm lacks permission.
+    local parent base
+    parent="$(cd "$(dirname "$target")" && pwd)"
+    base="$(basename "$target")"
+    docker run --rm \
+      --user root \
+      --entrypoint /bin/bash \
+      -v "${parent}:/cleanup-parent" \
+      "$BESU_IMAGE" \
+      -c "rm -rf \"/cleanup-parent/${base}\""
+  fi
+}
+
 if [[ "$FORCE_RESET" == "true" ]]; then
   echo "[network-init] Resetting existing network directory..."
-  rm -rf "$NETWORK_DIR"
+  safe_rm_dir "$NETWORK_DIR"
 fi
 
 if [[ -f "$NETWORK_DIR/genesis.json" && -f "$NETWORK_DIR/static-nodes.json" && -f "$NETWORK_DIR/permissions_config.toml" && -f "$NETWORK_DIR/nodes/validator-1/data/key" ]]; then
@@ -54,7 +73,7 @@ if [[ -f "$NETWORK_DIR/genesis.json" && -f "$NETWORK_DIR/static-nodes.json" && -
 fi
 
 echo "[network-init] Generating 4-node Hyperledger Besu QBFT network (mode=${DEPLOY_MODE})..."
-rm -rf "$NETWORK_DIR"
+safe_rm_dir "$NETWORK_DIR"
 mkdir -p "$NETWORK_DIR"
 
 # Prepare effective QBFT config (in prod mode, strip all well-known dev test accounts!)
@@ -80,6 +99,9 @@ if (mode === "prod") {
 fs.writeFileSync(process.argv[3], JSON.stringify(tmpl, null, 2));
 ' "$DEPLOY_MODE" "$ROOT_DIR/config/qbftConfigFile.template.json" "$EFFECTIVE_CONFIG"
 
+HOST_UID="$(id -u)"
+HOST_GID="$(id -g)"
+
 docker run --rm \
   --user root \
   --entrypoint /bin/bash \
@@ -89,7 +111,8 @@ docker run --rm \
         --config-file=/network/.qbftConfig.effective.json \
         --to=/tmp/besu-gen \
         --private-key-file-name=key \
-      && cp -R /tmp/besu-gen /network/generated"
+      && cp -R /tmp/besu-gen /network/generated \
+      && chown -R ${HOST_UID}:${HOST_GID} /network/generated"
 
 rm -f "$EFFECTIVE_CONFIG"
 cp "$NETWORK_DIR/generated/genesis.json" "$NETWORK_DIR/genesis.json"

@@ -1,0 +1,264 @@
+name: Multi-Distro Linux CI & Live Besu QBFT E2E
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ── Job 1: Multi-Distro Linux Compatibility Matrix ────────────────────────────
+  # Verifies shell scripts, native OpenSSL TLS cert generation, GNU tar backup,
+  # Solidity 0.8.28 compilation, TypeScript typecheck, 113-check static security
+  # audit, and full unit/governance/red-team/75-trial fuzzing across 5 Linux distros:
+  # Ubuntu 22.04, Ubuntu 24.04, Debian 12, Kali Linux Rolling, and Rocky Linux 9.
+  linux-distro-matrix:
+    name: "Linux Matrix (${{ matrix.distro.name }})"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        distro:
+          - name: "Ubuntu 22.04 LTS"
+            image: "ubuntu:22.04"
+            pkg: "apt"
+          - name: "Ubuntu 24.04 LTS"
+            image: "ubuntu:24.04"
+            pkg: "apt"
+          - name: "Debian 12 (Bookworm)"
+            image: "debian:12"
+            pkg: "apt"
+          - name: "Kali Linux (Rolling)"
+            image: "kalilinux/kali-rolling"
+            pkg: "apt"
+          - name: "Rocky Linux 9 (RHEL 9)"
+            image: "rockylinux:9"
+            pkg: "dnf"
+
+    container:
+      image: ${{ matrix.distro.image }}
+
+    steps:
+      - name: Install Linux distro prerequisites (${{ matrix.distro.pkg }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Rocky Linux 9's official OCI image omits ENV PATH, so actions/setup-node's
+          # core.addPath() would otherwise replace PATH with only Node's bin dir.
+          # Registering standard Linux bin paths in GITHUB_PATH before setup-node ensures
+          # Node 22 stays prepended ahead of /usr/bin on every distro.
+          printf '%s\n' /usr/local/sbin /usr/local/bin /usr/sbin /usr/bin /sbin /bin >> "$GITHUB_PATH"
+
+          if [[ "${{ matrix.distro.pkg }}" == "apt" ]]; then
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get -o Acquire::Retries=3 update -qq
+            apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+              bash ca-certificates curl findutils git gzip openssl procps tar xz-utils
+          elif [[ "${{ matrix.distro.pkg }}" == "dnf" ]]; then
+            # Rocky Linux 9 ships with curl-minimal (provides /usr/bin/curl); avoid conflicting with full curl
+            dnf install -y -q \
+              bash ca-certificates findutils git gzip openssl procps-ng tar xz
+          else
+            echo "Unsupported package manager: ${{ matrix.distro.pkg }}" >&2
+            exit 1
+          fi
+          command -v bash git openssl tar gzip curl
+
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js 22 LTS
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Print Linux OS & toolchain fingerprint
+        shell: bash
+        run: |
+          echo "=== /etc/os-release ==="
+          cat /etc/os-release
+          echo "=== Versions ==="
+          uname -a
+          bash --version | head -n 1
+          openssl version
+          node -v
+          npm -v
+
+      - name: Install npm dependencies
+        shell: bash
+        run: npm ci
+
+      - name: Verify shell scripts, native OpenSSL TLS cert & GNU tar backup
+        shell: bash
+        run: |
+          set -euo pipefail
+          # 1. Syntax check all bash automation scripts
+          bash -n scripts/network-init.sh scripts/bootstrap.sh scripts/gen-tls-certs.sh scripts/backup-validators.sh
+
+          # 2. Verify ECDSA P-256 + SAN certificate generation on this distro's native OpenSSL
+          bash ./scripts/gen-tls-certs.sh --force
+          test "$(stat -c '%a' gateway/certs/server.key)" = "600"
+          test "$(stat -c '%a' gateway/certs/server.crt)" = "644"
+          CERT_TEXT="$(openssl x509 -in gateway/certs/server.crt -noout -text)"
+          echo "$CERT_TEXT" | grep -q "prime256v1"
+          echo "$CERT_TEXT" | grep -q "DNS:rpc-gateway"
+          echo "$CERT_TEXT" | grep -q "IP Address:127.0.0.1"
+
+          # 3. Verify backup-validators.sh on this distro's GNU tar & date (zero validator key leak)
+          mkdir -p network/nodes/validator-1/data deployments
+          echo '{"config":{}}' > network/genesis.json
+          echo '[]' > network/static-nodes.json
+          echo 'nodes-allowlist=[]' > network/permissions_config.toml
+          echo '[]' > network/validators.json
+          echo '0xdeadbeef_mock_validator_private_key' > network/nodes/validator-1/data/key
+          echo '{"privateKeysEmbedded":false}' > deployments/besu-qbft.json
+          bash ./scripts/backup-validators.sh backup
+          ARCHIVE="$(ls -1t backups/besu-oauth-snapshot-*.tar.gz | head -n 1)"
+          test "$(stat -c '%a' "$ARCHIVE")" = "600"
+          tar -tzf "$ARCHIVE" | grep -q "^network/genesis.json$"
+          if tar -tzf "$ARCHIVE" | grep -q "data/key"; then
+            echo "ERROR: Validator private key leaked into backup archive!" >&2
+            exit 1
+          fi
+          rm -rf network deployments backups gateway/certs
+          echo "[OK] Distro shell, OpenSSL TLS, and tar backup checks passed."
+
+      - name: Compile Solidity 0.8.28 (Cancun + viaIR) & TypeScript typecheck
+        shell: bash
+        run: |
+          npm run compile
+          npx tsc --noEmit
+
+      - name: Run 113-check Static Security Audit + Unit, Governance, Red-Team & 75-Trial Fuzzing Suite
+        shell: bash
+        run: npm run audit:security
+
+  # ── Job 2: Live 4-Node Besu QBFT + Nginx TLS HA Gateway + Live E2E on Linux ─
+  # Runs full Dockerized 4-validator QBFT network, non-root Linux permissions,
+  # UUPS + Multisig + Timelock deployment, 8/8 live E2E (including stopping
+  # PRIMARY validator-1 for true HA+BFT failover), CLI demo, ops monitor/GC/backup,
+  # Rocky/Kali live TLS 1.3 client interop, and prod-mode genesis verification.
+  live-besu-e2e-linux:
+    name: "Live Besu QBFT E2E & HA/BFT (${{ matrix.os }})"
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ["ubuntu-22.04", "ubuntu-24.04"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js 22 LTS
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Run full one-command bootstrap & 8/8 live E2E (incl. HA+BFT failover)
+        run: ./scripts/bootstrap.sh --reset
+
+      - name: Verify live HTTPS Strict-CSP Dashboard, HTTPS RPC & Static Security Audit
+        run: |
+          set -euo pipefail
+          # 1. Static security audit with live deployment manifest present (113/113 checks)
+          npm run audit:static
+
+          # 2. Verify Strict-CSP HTTPS dashboard (:8443)
+          HEADERS="$(curl -skfI https://127.0.0.1:8443/dashboard/)"
+          echo "$HEADERS" | grep -qi "content-security-policy:"
+          echo "$HEADERS" | grep -q "script-src 'self'"
+
+          # 3. Verify HTTPS JSON-RPC (:8443/rpc) returns Chain ID 13370 (0x343a)
+          RPC_RESP="$(curl -skf -X POST https://127.0.0.1:8443/rpc \
+            -H 'Content-Type: application/json' \
+            -d '{"jsonrpc":"2.0","method":"eth_chainId","params":[],"id":1}')"
+          echo "$RPC_RESP" | grep -qi "0x343a"
+
+          # 4. Verify Besu native Prometheus metrics endpoint (:9545) inside cluster
+          docker exec besu-validator-1 bash -c \
+            'exec 3<>/dev/tcp/127.0.0.1/9545 && printf "GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n" >&3 && head -n 20 <&3' \
+            | grep -q "200 OK"
+          echo "[OK] HTTPS Strict-CSP, HTTPS RPC, and Besu Prometheus metrics verified."
+
+      - name: Cross-distro live TLS 1.3 & RPC client smoke (Rocky Linux 9 & Kali Linux)
+        if: matrix.os == 'ubuntu-24.04'
+        run: |
+          set -euo pipefail
+          echo "=== Testing live HTTPS/RPC from Rocky Linux 9 container ==="
+          docker run --rm --network host rockylinux:9 bash -c '
+            set -euo pipefail
+            curl -skfI https://127.0.0.1:8443/dashboard/ | grep -qi "content-security-policy:"
+            curl -skf -X POST https://127.0.0.1:8443/rpc \
+              -H "Content-Type: application/json" \
+              -d "{\"jsonrpc\":\"2.0\",\"method\":\"eth_chainId\",\"params\":[],\"id\":1}" | grep -qi "0x343a"
+            echo "[OK] Rocky Linux 9 live HTTPS + JSON-RPC verified!"
+          '
+          echo "=== Testing live HTTPS/RPC from Kali Linux Rolling container ==="
+          docker run --rm --network host kalilinux/kali-rolling bash -c '
+            set -euo pipefail
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get -o Acquire::Retries=3 update -qq
+            apt-get -o Acquire::Retries=3 install -y --no-install-recommends curl ca-certificates >/dev/null
+            curl -skfI https://127.0.0.1:8443/dashboard/ | grep -qi "content-security-policy:"
+            curl -skf -X POST https://127.0.0.1:8443/rpc \
+              -H "Content-Type: application/json" \
+              -d "{\"jsonrpc\":\"2.0\",\"method\":\"eth_chainId\",\"params\":[],\"id\":1}" | grep -qi "0x343a"
+            echo "[OK] Kali Linux Rolling live HTTPS + JSON-RPC verified!"
+          '
+
+      - name: Run full live CLI demo (all 4 OAuth 2.0 grants + Vault + GC)
+        run: npm run demo:cli -- --all
+
+      - name: Run production Ops tooling live (monitor, storage GC, zero-key backup)
+        run: |
+          set -euo pipefail
+          npm run ops:monitor -- --once
+          npm run ops:gc -- --once
+          npm run ops:backup
+          ARCHIVE="$(ls -1t backups/besu-oauth-snapshot-*.tar.gz | head -n 1)"
+          if tar -tzf "$ARCHIVE" | grep -q "data/key"; then
+            echo "ERROR: Validator private key leaked into live backup archive!" >&2
+            exit 1
+          fi
+          echo "[OK] Live monitor, GC worker, and zero-key backup verified."
+
+      - name: Verify prod-mode genesis (zero dev accounts) & non-root Linux reset
+        run: |
+          set -euo pipefail
+          docker compose down -v
+          ./scripts/network-init.sh --mode prod --force
+          node -e '
+            const fs = require("node:fs");
+            const g = JSON.parse(fs.readFileSync("network/genesis.json", "utf8"));
+            const keys = Object.keys(g.alloc || {});
+            if (keys.length !== 0) {
+              throw new Error("Expected 0 dev genesis alloc accounts in prod mode, found: " + keys.length);
+            }
+            console.log("[OK] Verified DEPLOY_MODE=prod genesis contains 0 Hardhat dev accounts.");
+          '
+
+      - name: Collect container diagnostics on failure
+        if: failure()
+        run: |
+          docker compose ps -a || true
+          docker compose logs --tail=80 || true
+
+      - name: Cleanup Docker stack
+        if: always()
+        run: docker compose down -v || true

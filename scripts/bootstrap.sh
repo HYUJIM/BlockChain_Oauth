@@ -50,7 +50,7 @@ echo "========================================================================"
 echo "  Production On-Chain OAuth 2.0 + Besu QBFT Bootstrap (mode=${DEPLOY_MODE})"
 echo "========================================================================"
 
-for bin in docker node npm; do
+for bin in docker node npm openssl; do
   if ! command -v "$bin" >/dev/null 2>&1; then
     echo "[bootstrap] ERROR: Required tool '$bin' is not installed." >&2
     exit 1
@@ -64,7 +64,13 @@ fi
 if [[ "$RESET_FLAG" == "true" ]]; then
   echo "[bootstrap] --reset requested: tearing down Besu cluster, gateway & state..."
   docker compose down -v >/dev/null 2>&1 || true
-  rm -rf "$ROOT_DIR/network" "$ROOT_DIR/deployments/besu-qbft.json" "$ROOT_DIR/dashboard/deployment.js"
+  if ! rm -rf "$ROOT_DIR/network" 2>/dev/null; then
+    docker run --rm --user root --entrypoint /bin/bash \
+      -v "$ROOT_DIR:/cleanup-root" \
+      "${BESU_IMAGE:-hyperledger/besu:latest}" \
+      -c "rm -rf /cleanup-root/network"
+  fi
+  rm -rf "$ROOT_DIR/deployments/besu-qbft.json" "$ROOT_DIR/dashboard/deployment.js"
 fi
 
 if [[ ! -d "$ROOT_DIR/node_modules" ]]; then
