@@ -1,0 +1,29 @@
+# Dependencies
+node_modules/
+
+# Build & Hardhat outputs
+artifacts/
+cache/
+typechain-types/
+dist/
+coverage/
+
+# Auto-generated Besu QBFT private network data & validator keys
+network/
+
+# Auto-generated deployment manifests (re-created on bootstrap)
+deployments/besu-qbft.json
+dashboard/deployment.js
+
+# Auto-generated TLS certs & runtime ops logs
+gateway/certs/
+ops/logs/
+backups/
+
+# Environment overrides
+.env
+.env.local
+
+# OS & Editor
+.DS_Store
+*.log

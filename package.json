@@ -1,0 +1,49 @@
+{
+  "name": "blockchain-oauth2",
+  "version": "1.0.0",
+  "description": "100% On-Chain OAuth 2.0 (RFC 6749/7636/7662/7009/8414/8628/9449/9700) on an automated Hyperledger Besu QBFT private blockchain network",
+  "private": true,
+  "scripts": {
+    "bootstrap": "bash ./scripts/bootstrap.sh",
+    "bootstrap:prod": "bash ./scripts/bootstrap.sh --mode prod",
+    "network:init": "bash ./scripts/network-init.sh",
+    "network:up": "docker compose up -d validator-1 validator-2 validator-3 validator-4 rpc-gateway",
+    "network:wait": "node ./scripts/wait-for-network.mjs",
+    "network:down": "docker compose down",
+    "network:reset": "docker compose down -v && rm -rf network deployments/besu-qbft.json dashboard/deployment.js",
+    "network:logs": "docker compose logs -f validator-1 rpc-gateway",
+    "compile": "CI=true hardhat compile",
+    "deploy:besu": "CI=true hardhat run deploy/deploy-oauth.ts --network besu",
+    "adapter:start": "tsx adapter/server.ts",
+    "ops:tls": "bash ./scripts/gen-tls-certs.sh",
+    "ops:monitor": "tsx ops/security-monitor.ts",
+    "ops:gc": "tsx ops/storage-gc-worker.ts",
+    "ops:monitoring:up": "docker compose --profile monitoring up -d prometheus grafana",
+    "ops:monitoring:down": "docker compose --profile monitoring stop prometheus grafana",
+    "ops:backup": "bash ./scripts/backup-validators.sh backup",
+    "audit:static": "node ./scripts/static-security-check.mjs",
+    "audit:security": "node ./scripts/static-security-check.mjs && CI=true hardhat test",
+    "test": "CI=true hardhat test",
+    "test:unit": "CI=true hardhat test test/unit/OAuth2Suite.test.ts",
+    "test:fuzz": "CI=true hardhat test test/unit/OAuth2Fuzz.test.ts",
+    "test:e2e": "tsx test/e2e/live-oauth.e2e.ts",
+    "demo:cli": "tsx sdk/src/cli.ts",
+    "dashboard:open": "open https://127.0.0.1:8443/dashboard/ || xdg-open https://127.0.0.1:8443/dashboard/"
+  },
+  "dependencies": {
+    "@openzeppelin/contracts": "^5.6.1",
+    "@openzeppelin/contracts-upgradeable": "^5.6.1",
+    "ethers": "^6.17.0"
+  },
+  "devDependencies": {
+    "@nomicfoundation/hardhat-toolbox": "^6.1.2",
+    "@types/chai": "^4.3.20",
+    "@types/mocha": "^10.0.10",
+    "@types/node": "^22.15.0",
+    "chai": "^4.5.0",
+    "hardhat": "^2.30.0",
+    "ts-node": "^10.9.2",
+    "tsx": "^4.19.4",
+    "typescript": "^5.8.3"
+  }
+}

@@ -1,0 +1,55 @@
+{
+  "genesis": {
+    "config": {
+      "chainId": 13370,
+      "berlinBlock": 0,
+      "londonBlock": 0,
+      "shanghaiTime": 0,
+      "cancunTime": 0,
+      "zeroBaseFee": true,
+      "qbft": {
+        "blockperiodseconds": 2,
+        "epochlength": 30000,
+        "requesttimeoutseconds": 4
+      }
+    },
+    "nonce": "0x0",
+    "timestamp": "0x58ee40ba",
+    "gasLimit": "0x1c9c380",
+    "difficulty": "0x1",
+    "mixHash": "0x63746963616c2062797a616e74696e65206661756c7420746f6c6572616e6365",
+    "coinbase": "0x0000000000000000000000000000000000000000",
+    "alloc": {
+      "f39Fd6e51aad88F6F4ce6aB8827279cffFb92266": {
+        "comment": "Deployer & OAuth Admin (Dev Account #0)",
+        "balance": "0x21e19e0c9bab2400000"
+      },
+      "70997970C51812dc3A010C7d01b50e0d17dc79C8": {
+        "comment": "Resource Owner Alice (Dev Account #1)",
+        "balance": "0x21e19e0c9bab2400000"
+      },
+      "3C44CdDdB6a900fa2b585dd299e03d12FA4293BC": {
+        "comment": "Confidential OAuth Client (Dev Account #2)",
+        "balance": "0x21e19e0c9bab2400000"
+      },
+      "90F79bf6EB2c4f870365E785982E1f101E93b906": {
+        "comment": "Public & Device OAuth Client (Dev Account #3)",
+        "balance": "0x21e19e0c9bab2400000"
+      },
+      "15d34AAf54267DB7D7c367839AAf71A00a2C6A65": {
+        "comment": "Adversary / Third Party Eve (Dev Account #4)",
+        "balance": "0x21e19e0c9bab2400000"
+      },
+      "9965507D1a55bcC2695C58ba16FB37d819B0A4dc": {
+        "comment": "Second Resource Owner Bob (Dev Account #5)",
+        "balance": "0x21e19e0c9bab2400000"
+      }
+    }
+  },
+  "blockchain": {
+    "nodes": {
+      "generate": true,
+      "count": 4
+    }
+  }
+}
