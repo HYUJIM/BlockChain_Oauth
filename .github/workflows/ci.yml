@@ -52,6 +52,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # Rocky Linux 9's official OCI image omits ENV PATH, so actions/setup-node's
+          # core.addPath() would otherwise replace PATH with only Node's bin dir.
+          # Registering standard Linux bin paths in GITHUB_PATH before setup-node ensures
+          # Node 22 stays prepended ahead of /usr/bin on every distro.
+          printf '%s\n' /usr/local/sbin /usr/local/bin /usr/sbin /usr/bin /sbin /bin >> "$GITHUB_PATH"
+
           if [[ "${{ matrix.distro.pkg }}" == "apt" ]]; then
             export DEBIAN_FRONTEND=noninteractive
             apt-get -o Acquire::Retries=3 update -qq
@@ -68,10 +74,10 @@ jobs:
           command -v bash git openssl tar gzip curl
 
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Node.js 22 LTS
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "22"
           cache: "npm"
@@ -153,10 +159,10 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Node.js 22 LTS
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "22"
           cache: "npm"
