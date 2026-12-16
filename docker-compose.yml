@@ -1,0 +1,245 @@
+x-besu-common: &besu-common
+  image: ${BESU_IMAGE:-hyperledger/besu:latest}
+  restart: unless-stopped
+  environment:
+    BESU_OPTS: "-Xmx512m"
+  healthcheck:
+    test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8545 && BODY='{\"jsonrpc\":\"2.0\",\"method\":\"eth_blockNumber\",\"params\":[],\"id\":1}' && printf 'POST / HTTP/1.1\\r\\nHost: localhost\\r\\nContent-Type: application/json\\r\\nContent-Length: %d\\r\\nConnection: close\\r\\n\\r\\n%s' \"$${#BODY}\" \"$$BODY\" >&3 && grep -q '\"result\"' <&3"]
+    interval: 3s
+    timeout: 3s
+    retries: 30
+    start_period: 8s
+
+services:
+  # ── 4-Validator Hyperledger Besu QBFT Consortium Mesh (Internal Subnet Only) ──
+  validator-1:
+    <<: *besu-common
+    container_name: besu-validator-1
+    command:
+      - --data-path=/opt/besu/data
+      - --genesis-file=/opt/besu/config/genesis.json
+      - --static-nodes-file=/opt/besu/config/static-nodes.json
+      - --permissions-nodes-config-file-enabled
+      - --permissions-nodes-config-file=/opt/besu/config/permissions_config.toml
+      - --discovery-enabled=false
+      - --p2p-host=172.28.0.11
+      - --p2p-port=30303
+      - --nat-method=NONE
+      - --rpc-http-enabled
+      - --rpc-http-host=0.0.0.0
+      - --rpc-http-port=8545
+      - --rpc-http-api=ETH,NET,QBFT,WEB3
+      - --rpc-ws-enabled
+      - --rpc-ws-host=0.0.0.0
+      - --rpc-ws-port=8546
+      - --rpc-ws-api=ETH,NET,QBFT,WEB3
+      - --metrics-enabled
+      - --metrics-host=0.0.0.0
+      - --metrics-port=9545
+      - --metrics-protocol=PROMETHEUS
+      - --host-allowlist=localhost,127.0.0.1,validator-1,rpc-gateway,172.28.0.11
+      - --min-gas-price=0
+      - --logging=INFO
+    volumes:
+      - ./network/genesis.json:/opt/besu/config/genesis.json:ro
+      - ./network/static-nodes.json:/opt/besu/config/static-nodes.json:ro
+      - ./network/permissions_config.toml:/opt/besu/config/permissions_config.toml:ro
+      - ./network/nodes/validator-1/data:/opt/besu/data
+    networks:
+      besu_qbft_net:
+        ipv4_address: 172.28.0.11
+
+  validator-2:
+    <<: *besu-common
+    container_name: besu-validator-2
+    command:
+      - --data-path=/opt/besu/data
+      - --genesis-file=/opt/besu/config/genesis.json
+      - --static-nodes-file=/opt/besu/config/static-nodes.json
+      - --permissions-nodes-config-file-enabled
+      - --permissions-nodes-config-file=/opt/besu/config/permissions_config.toml
+      - --discovery-enabled=false
+      - --p2p-host=172.28.0.12
+      - --p2p-port=30303
+      - --nat-method=NONE
+      - --rpc-http-enabled
+      - --rpc-http-host=0.0.0.0
+      - --rpc-http-port=8545
+      - --rpc-http-api=ETH,NET,QBFT,WEB3
+      - --metrics-enabled
+      - --metrics-host=0.0.0.0
+      - --metrics-port=9545
+      - --metrics-protocol=PROMETHEUS
+      - --host-allowlist=localhost,127.0.0.1,validator-2,rpc-gateway,172.28.0.12
+      - --min-gas-price=0
+      - --logging=INFO
+    volumes:
+      - ./network/genesis.json:/opt/besu/config/genesis.json:ro
+      - ./network/static-nodes.json:/opt/besu/config/static-nodes.json:ro
+      - ./network/permissions_config.toml:/opt/besu/config/permissions_config.toml:ro
+      - ./network/nodes/validator-2/data:/opt/besu/data
+    networks:
+      besu_qbft_net:
+        ipv4_address: 172.28.0.12
+
+  validator-3:
+    <<: *besu-common
+    container_name: besu-validator-3
+    command:
+      - --data-path=/opt/besu/data
+      - --genesis-file=/opt/besu/config/genesis.json
+      - --static-nodes-file=/opt/besu/config/static-nodes.json
+      - --permissions-nodes-config-file-enabled
+      - --permissions-nodes-config-file=/opt/besu/config/permissions_config.toml
+      - --discovery-enabled=false
+      - --p2p-host=172.28.0.13
+      - --p2p-port=30303
+      - --nat-method=NONE
+      - --rpc-http-enabled
+      - --rpc-http-host=0.0.0.0
+      - --rpc-http-port=8545
+      - --rpc-http-api=ETH,NET,QBFT,WEB3
+      - --metrics-enabled
+      - --metrics-host=0.0.0.0
+      - --metrics-port=9545
+      - --metrics-protocol=PROMETHEUS
+      - --host-allowlist=localhost,127.0.0.1,validator-3,rpc-gateway,172.28.0.13
+      - --min-gas-price=0
+      - --logging=INFO
+    volumes:
+      - ./network/genesis.json:/opt/besu/config/genesis.json:ro
+      - ./network/static-nodes.json:/opt/besu/config/static-nodes.json:ro
+      - ./network/permissions_config.toml:/opt/besu/config/permissions_config.toml:ro
+      - ./network/nodes/validator-3/data:/opt/besu/data
+    networks:
+      besu_qbft_net:
+        ipv4_address: 172.28.0.13
+
+  validator-4:
+    <<: *besu-common
+    container_name: besu-validator-4
+    command:
+      - --data-path=/opt/besu/data
+      - --genesis-file=/opt/besu/config/genesis.json
+      - --static-nodes-file=/opt/besu/config/static-nodes.json
+      - --permissions-nodes-config-file-enabled
+      - --permissions-nodes-config-file=/opt/besu/config/permissions_config.toml
+      - --discovery-enabled=false
+      - --p2p-host=172.28.0.14
+      - --p2p-port=30303
+      - --nat-method=NONE
+      - --rpc-http-enabled
+      - --rpc-http-host=0.0.0.0
+      - --rpc-http-port=8545
+      - --rpc-http-api=ETH,NET,QBFT,WEB3
+      - --metrics-enabled
+      - --metrics-host=0.0.0.0
+      - --metrics-port=9545
+      - --metrics-protocol=PROMETHEUS
+      - --host-allowlist=localhost,127.0.0.1,validator-4,rpc-gateway,172.28.0.14
+      - --min-gas-price=0
+      - --logging=INFO
+    volumes:
+      - ./network/genesis.json:/opt/besu/config/genesis.json:ro
+      - ./network/static-nodes.json:/opt/besu/config/static-nodes.json:ro
+      - ./network/permissions_config.toml:/opt/besu/config/permissions_config.toml:ro
+      - ./network/nodes/validator-4/data:/opt/besu/data
+    networks:
+      besu_qbft_net:
+        ipv4_address: 172.28.0.14
+
+  # ── Edge HTTPS/TLS + HA + Rate-Limiting RPC & Strict-CSP Dashboard Gateway ──
+  rpc-gateway:
+    image: nginx:alpine
+    container_name: besu-rpc-gateway
+    restart: unless-stopped
+    depends_on:
+      validator-1:
+        condition: service_healthy
+      validator-2:
+        condition: service_healthy
+      validator-3:
+        condition: service_healthy
+      validator-4:
+        condition: service_healthy
+    volumes:
+      - ./gateway/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./gateway/certs:/etc/nginx/certs:ro
+      - ./dashboard:/usr/share/nginx/html/dashboard:ro
+      - ./node_modules/ethers/dist:/usr/share/nginx/html/node_modules/ethers/dist:ro
+    ports:
+      - "127.0.0.1:8545:8545"
+      - "127.0.0.1:8546:8546"
+      - "127.0.0.1:8443:8443"
+      - "127.0.0.1:8444:8444"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8545/healthz | grep -q ok || exit 1"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+    networks:
+      besu_qbft_net:
+        ipv4_address: 172.28.0.10
+
+  # ── Optional Observability Stack (`docker compose --profile monitoring up -d`) ──
+  prometheus:
+    profiles: ["monitoring"]
+    image: prom/prometheus:latest
+    container_name: besu-oauth-prometheus
+    restart: unless-stopped
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./ops/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "127.0.0.1:9090:9090"
+    networks:
+      besu_qbft_net:
+        ipv4_address: 172.28.0.30
+
+  grafana:
+    profiles: ["monitoring"]
+    image: grafana/grafana:latest
+    container_name: besu-oauth-grafana
+    restart: unless-stopped
+    depends_on:
+      - prometheus
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - ./ops/grafana/provisioning:/etc/grafana/provisioning:ro
+    ports:
+      - "127.0.0.1:3000:3000"
+    networks:
+      besu_qbft_net:
+        ipv4_address: 172.28.0.31
+
+  oauth-deployer:
+    profiles: ["deploy"]
+    build:
+      context: .
+      dockerfile: Dockerfile.deployer
+    container_name: besu-oauth-deployer
+    depends_on:
+      rpc-gateway:
+        condition: service_healthy
+    environment:
+      BESU_RPC_URL: http://172.28.0.10:8545
+      DEPLOY_MODE: ${DEPLOY_MODE:-dev}
+      DEPLOYER_PRIVATE_KEY: ${DEPLOYER_PRIVATE_KEY:-0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80}
+    volumes:
+      - ./deployments:/app/deployments
+      - ./dashboard:/app/dashboard
+      - ./network:/app/network:ro
+    networks:
+      besu_qbft_net:
+        ipv4_address: 172.28.0.20
+
+networks:
+  besu_qbft_net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24
