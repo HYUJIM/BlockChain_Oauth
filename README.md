@@ -1,6 +1,6 @@
-# Production-Hardened 100% On-Chain OAuth 2.0 on Hyperledger Besu QBFT
+# Production-Hardened 100% On-Chain OIDC Login & OAuth 2.0 on Hyperledger Besu QBFT
 
-중앙 OAuth 서버와 데이터베이스 없이 **Hyperledger Besu QBFT 4-Validator 블록체인 네트워크와 스마트 컨트랙트만으로 실제 운영 수준(Production-Grade)의 OAuth 2.0 전체 표준을 구현**하고, 단일 명령으로 자동 구축·배포·검증하는 시스템입니다.
+중앙 인증/OAuth 서버와 데이터베이스 없이 **Hyperledger Besu QBFT 4-Validator 블록체인 네트워크와 스마트 컨트랙트만으로 실제 운영 수준(Production-Grade)의 블록체인 로그인(DID · SIWE/EIP-712 · WebAuthn Passkey P-256 · MFA AAL3 · Social Recovery · OIDC)과 OAuth 2.0 전체 표준을 통합 구현**하고, 단일 명령으로 자동 구축·배포·검증하는 시스템입니다.
 
 ---
 
@@ -13,7 +13,8 @@
 | **키 관리 & 제로 시크릿** | `deployments/besu-qbft.json` 및 `dashboard/deployment.js`에 **개인키 0건 포함**. Validator 키 파일 `chmod 600` 제한. `--mode prod` 실행 시 테스트 제네시스 계정 전면 제거. |
 | **Zero-Gas 스팸 방어 & 스토리지 GC** | `OAuthClientRegistry.openRegistration = false` 기본값(검증된 클라이언트만 등록). 만료·소비된 인가 코드, 기기 코드, 토큰을 누구나 정리할 수 있는 **무허가 스토리지 가비지 컬렉션(`pruneExpiredAuthCodes`, `pruneExpiredDeviceCodes`, `pruneExpiredTokens`)** 제공(RFC 9700 재사용 탐지 무결성 보존). |
 | **프라이버시 & GDPR 준수** | Device Flow(`RFC 8628`)는 로컬 생성 `userCode`의 **해시(`userCodeHash`)만 온체인 등록/방출**(평문 로그 제로) + 승인 시 `clientId`·`scopesHash` 명시 검증으로 피싱 차단. `SampleResourceVault`는 평문 PII 대신 **암호화 커밋먼트·암호문 바이트**만 저장하고 **GDPR 삭제권(`eraseOwnData`)** 지원. |
-| **기존 HTTP 시스템 연동** | 선택형 **100% 무상태 HTTP 표준 어댑터(`adapter/server.ts`)**가 DB·개인키 없이 `GET /.well-known/oauth-authorization-server`(RFC 8414), `POST /oauth/introspect`(RFC 7662), `POST /oauth/verify-pop`(RFC 9449)를 온체인 컨트랙트로 직접 중계. |
+| **블록체인 로그인 & OIDC** | `OnChainIdentityRegistry` + `WebAuthnP256Verifier` + `OnChainSessionManager`(UUPS)가 중앙 비밀번호 DB 없이 **W3C DID(`did:besu:13370:...`)**, **실제 온체인 WebAuthn/Passkey(OpenZeppelin `WebAuthn.sol` + `P256.sol` secp256r1 + `rpIdHash` 피싱 차단 + `UV=1`)**, **SIWE/EIP-712**, **Dual-Factor MFA(AAL3)**, **다중 기기 세션 & O(1) 일괄 로그아웃**, **M-of-N Social Recovery + Timelock(복구 시 기존 Passkey 전면 폐기)**, **실시간 계정 동결(OAuth 토큰 연쇄 차단)**, **운영 닫힌 등록(`openIdentityRegistration=false`) & 예약 핸들 보호**, **OIDC Claims 브리지** 제공. |
+| **기존 HTTP 시스템 연동 & Rust 엣지** | 선택형 **100% 무상태 HTTP 표준 어댑터**(`adapter/server.ts` 및 고성능 **Rust `rust-services/`** — `axum` + `alloy` + 제로-스테일 블록 동기화 캐시)가 DB·개인키 없이 `GET /.well-known/openid-configuration`, `GET /.well-known/oauth-authorization-server`, `GET\|POST /oauth/userinfo`(기본 PoP 서명 필수), `POST /auth/verify-session`(기본 PoP 필수), `POST /oauth/introspect`, `POST /oauth/verify-pop`을 온체인 컨트랙트로 직접 중계. |
 
 ---
 
@@ -46,7 +47,11 @@ cp .env.example .env
 | `npm run ops:gc` | 무허가 만료 코드/토큰 자동 스토리지 GC 워커 (`--once` 크론잡 지원) |
 | `npm run ops:monitoring:up` | Prometheus(`:9090`) + 사전 구성된 Grafana 대시보드(`:3000`) 기동 |
 | `npm run ops:backup` | Validator/배포 설정 스냅샷 백업 (Validator 개인키 자동 제외) |
-| `npm run adapter:start` | 선택형 100% 무상태 HTTP OAuth 2.0 표준 어댑터 기동 (`http://127.0.0.1:8080`) |
+| `npm run adapter:start` | 선택형 100% 무상태 HTTP OAuth 2.0/OIDC 어댑터 기동 (`http://127.0.0.1:8080`, 기본 PoP 필수) |
+| `npm run rust:build` | 고성능 Rust OIDC/OAuth HTTP 게이트웨이 & 보안 모니터 릴리즈 빌드 (`rust-services/`) |
+| `npm run rust:adapter` | Rust (`axum` + `alloy`) 블록-동기 제로-스테일 캐시 HTTP OIDC/OAuth 게이트웨이 기동 (`:8081`) |
+| `npm run rust:monitor` | Rust 초경량 24/7 보안 이벤트 모니터 & Prometheus `/metrics` 익스포터 (`:9101`) |
+| `npm run bench:adapter` | Node.js vs Rust(무캐시 / 블록-동기 캐시) 라이브 Besu QBFT HTTP 검증 벤치마크 |
 | `npm run demo:cli -- --all` | 4대 Grant + 암호화 Vault + 스토리지 GC 전체 CLI 시연 |
 | `npm run test:e2e` | 라이브 4노드 보안 감사 + HTTP 어댑터 + **Primary `validator-1` 중단 HA/BFT 장애조치** E2E |
 | `npm run network:reset` | 컨테이너·네트워크 키·배포 매니페스트 완전 초기화 |
@@ -56,6 +61,7 @@ cp .env.example .env
 ## 컨트랙트 구성
 
 - **거버넌스 & 프록시**: [`OAuthMultisig.sol`](contracts/governance/OAuthMultisig.sol), [`OAuthTimelock.sol`](contracts/governance/OAuthTimelock.sol), [`OAuthProxy.sol`](contracts/governance/OAuthProxy.sol)
+- **온체인 로그인 & OIDC 레이어 (UUPS Upgradeable)**: [`OnChainIdentityRegistry.sol`](contracts/auth/OnChainIdentityRegistry.sol), [`WebAuthnP256Verifier.sol`](contracts/auth/WebAuthnP256Verifier.sol), [`OnChainSessionManager.sol`](contracts/auth/OnChainSessionManager.sol)
 - **OAuth 2.0 코어 (UUPS Upgradeable)**: [`OAuthScopeRegistry.sol`](contracts/OAuthScopeRegistry.sol), [`OAuthClientRegistry.sol`](contracts/OAuthClientRegistry.sol), [`OAuthTokenManager.sol`](contracts/OAuthTokenManager.sol), [`OAuthAuthorizationServer.sol`](contracts/OAuthAuthorizationServer.sol)
 - **리소스 서버 (Zero-PII & GDPR)**: [`OAuthResourceGuard.sol`](contracts/resource/OAuthResourceGuard.sol), [`SampleResourceVault.sol`](contracts/resource/SampleResourceVault.sol)
 

@@ -20,6 +20,9 @@ gateway/certs/
 ops/logs/
 backups/
 
+# Rust build outputs
+rust-services/target/
+
 # Environment overrides
 .env
 .env.local
