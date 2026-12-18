@@ -16,6 +16,7 @@ export interface DeploymentManifest {
     rpcAdminApiDisabled: boolean;
     zeroPiiOnChain: boolean;
     privateKeysEmbedded: boolean;
+    blockchainAuthLayer?: string;
   };
   network: {
     name: string;
@@ -41,12 +42,16 @@ export interface DeploymentManifest {
     OAuthTokenManager: string;
     OAuthAuthorizationServer: string;
     SampleResourceVault: string;
+    OnChainIdentityRegistry: string;
+    OnChainSessionManager: string;
   };
   implementations: {
     OAuthScopeRegistry: string;
     OAuthClientRegistry: string;
     OAuthTokenManager: string;
     OAuthAuthorizationServer: string;
+    OnChainIdentityRegistry: string;
+    OnChainSessionManager: string;
   };
   abis: {
     OAuthMultisig: ethers.InterfaceAbi;
@@ -56,6 +61,8 @@ export interface DeploymentManifest {
     OAuthTokenManager: ethers.InterfaceAbi;
     OAuthAuthorizationServer: ethers.InterfaceAbi;
     SampleResourceVault: ethers.InterfaceAbi;
+    OnChainIdentityRegistry: ethers.InterfaceAbi;
+    OnChainSessionManager: ethers.InterfaceAbi;
   };
   scopes: Record<string, { name: string; scopeId: string; description: string }>;
   clients: {
@@ -188,6 +195,8 @@ export class OnChainOAuthClient {
   public readonly tokenManager: Contract;
   public readonly authServer: Contract;
   public readonly resourceVault: Contract;
+  public readonly identityRegistry: Contract;
+  public readonly sessionManager: Contract;
 
   constructor(manifest?: DeploymentManifest, rpcUrlOverride?: string) {
     this.manifest = manifest ?? loadDeploymentManifest();
@@ -228,6 +237,16 @@ export class OnChainOAuthClient {
     this.resourceVault = new Contract(
       this.manifest.contracts.SampleResourceVault,
       this.manifest.abis.SampleResourceVault,
+      this.provider
+    );
+    this.identityRegistry = new Contract(
+      this.manifest.contracts.OnChainIdentityRegistry,
+      this.manifest.abis.OnChainIdentityRegistry,
+      this.provider
+    );
+    this.sessionManager = new Contract(
+      this.manifest.contracts.OnChainSessionManager,
+      this.manifest.abis.OnChainSessionManager,
       this.provider
     );
   }

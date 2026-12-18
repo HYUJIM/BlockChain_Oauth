@@ -7,6 +7,7 @@ import readline from "node:readline/promises";
 import { stdin as input, stdout as output } from "node:process";
 import { ethers, Contract } from "ethers";
 import { OnChainOAuthClient, generatePkcePair, encryptVaultPayload, TX_OPTS } from "./oauthClient";
+import { OnChainAuthClient, generatePasskeyKeyPair, formatDid } from "./authClient";
 import { getDevWallet } from "./devKeyring";
 
 function shortHex(hex: string): string {
@@ -24,6 +25,8 @@ async function showStatus(sdk: OnChainOAuthClient) {
   console.log(`  Protocol Version:     ${meta.protocolVersion} (ERC-1967 UUPS Proxy)`);
   console.log(`  AuthorizationServer:  ${meta.authorizationServer}`);
   console.log(`  TokenManager:         ${meta.tokenManager}`);
+  console.log(`  IdentityRegistry:     ${sdk.manifest.contracts.OnChainIdentityRegistry} (DID + Passkey P-256 + Social Recovery)`);
+  console.log(`  SessionManager:       ${sdk.manifest.contracts.OnChainSessionManager} (SIWE + Passkey + MFA AAL3 + OIDC)`);
   console.log(`  SampleResourceVault:  ${sdk.manifest.contracts.SampleResourceVault} (Zero-PII Encrypted + GDPR Erase)`);
   console.log(`  Governance Multisig:  ${sdk.manifest.governance.OAuthMultisig} (${sdk.manifest.governance.multisigThreshold}-of-${sdk.manifest.governance.multisigOwners.length})`);
   console.log(`  Governance Timelock:  ${sdk.manifest.governance.OAuthTimelock} (delay=${sdk.manifest.governance.timelockMinDelaySeconds}s)`);
@@ -146,17 +149,77 @@ async function runGrant4(sdk: OnChainOAuthClient) {
   console.log(`  6) Alice revoked IoT token (tx ${shortHex(revHash)}) -> active=${(await sdk.introspect(tokens.accessTokenId)).active}`);
 }
 
+async function runBlockchainLoginDemo(sdk: OnChainOAuthClient) {
+  console.log("\n--- [Auth Layer] 100% On-Chain Login: Passkey (WebAuthn P-256) + SIWE + MFA AAL3 + O(1) Global Logout + OIDC ---");
+  const auth = new OnChainAuthClient(sdk);
+  const relayer = getDevWallet("bob", sdk.provider);
+
+  // Ephemeral 0-ETH user wallet so repeated CLI runs never collide on handle uniqueness
+  const userWallet = ethers.Wallet.createRandom().connect(sdk.provider);
+  const handle = `user_${Date.now().toString(36).slice(-6)}`;
+  const passkey = generatePasskeyKeyPair("localhost");
+
+  const reg = await auth.registerIdentityWithPasskey(
+    userWallet,
+    handle,
+    passkey,
+    "MacBook-TouchID",
+    ethers.keccak256(ethers.toUtf8Bytes("encrypted-user-profile")),
+    "ipfs://bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi"
+  );
+  console.log(`  1) Registered DID ${formatDid(auth.chainId, userWallet.address)} (@${handle}) + P-256 Passkey`);
+
+  // Login A: Zero-wallet Passkey (WebAuthn secp256r1) login submitted by 0-ETH ephemeral relayer
+  const device1 = ethers.Wallet.createRandom().connect(sdk.provider);
+  const pkLogin = await auth.loginWithPasskey(
+    relayer,
+    reg.identityId,
+    passkey,
+    device1.address,
+    "app.besu-sso.local",
+    "Safari-Passkey"
+  );
+  const claimsPk = await auth.getOidcClaims(pkLogin.sessionId, "app.besu-sso.local");
+  console.log(`  2) Passkey WebAuthn Login PASS -> session=${shortHex(pkLogin.sessionId)}, acr=${claimsPk.acr}, handle=@${claimsPk.handle}`);
+
+  // Enable MFA (requires Wallet + Passkey dual-factor AAL3!)
+  await auth.setMfaRequired(userWallet, true);
+  const device2 = ethers.Wallet.createRandom().connect(sdk.provider);
+  const mfaLogin = await auth.loginWithMfa(
+    userWallet,
+    relayer,
+    reg.identityId,
+    passkey,
+    device2.address,
+    "admin.besu-sso.local",
+    "Workstation-MFA"
+  );
+  const claimsMfa = await auth.getOidcClaims(mfaLogin.sessionId, "admin.besu-sso.local");
+  console.log(`  3) Dual-Factor MFA Login PASS -> session=${shortHex(mfaLogin.sessionId)}, acr=${claimsMfa.acr}, mfa=${claimsMfa.mfaEnabled}`);
+
+  // O(1) Global Logout All Devices
+  await auth.logoutAllSessions(userWallet, reg.identityId);
+  const s1After = await auth.verifySession(pkLogin.sessionId, "app.besu-sso.local");
+  const s2After = await auth.verifySession(mfaLogin.sessionId, "admin.besu-sso.local");
+  console.log(`  4) O(1) Global Logout -> device1.active=${s1After.active}, device2.active=${s2After.active}`);
+
+  // Permissionless Session Storage GC
+  const gcTx = await auth.pruneExpiredSessions(relayer, [pkLogin.sessionId, mfaLogin.sessionId]);
+  console.log(`  5) [Storage GC] Pruned invalidated sessions (tx ${shortHex(gcTx)})`);
+}
+
 async function main() {
   const sdk = new OnChainOAuthClient();
   const autoAll = process.argv.includes("--all");
 
   if (autoAll) {
     await showStatus(sdk);
+    await runBlockchainLoginDemo(sdk);
     const { refreshTokenId } = await runGrant1(sdk);
     await runGrant2(sdk);
     await runGrant3(sdk, refreshTokenId);
     await runGrant4(sdk);
-    console.log("\nAll Production-Hardened OAuth 2.0 Flows, Privacy & Storage GC verified live!\n");
+    console.log("\nAll Production-Hardened On-Chain Login (Passkey/MFA/OIDC) + OAuth 2.0 Flows verified live!\n");
     return;
   }
 
@@ -166,16 +229,17 @@ async function main() {
   try {
     await showStatus(sdk);
     while (true) {
-      console.log("\nSelect an On-Chain OAuth 2.0 action:");
-      console.log("  1) Show Besu Network, Governance & RFC 8414 Metadata");
+      console.log("\nSelect an On-Chain Auth / OAuth 2.0 action:");
+      console.log("  1) Show Besu Network, Governance & RFC 8414/OIDC Metadata");
       console.log("  2) Run Grant 1: Auth Code + PKCE + Encrypted Vault + Storage GC");
       console.log("  3) Run Grant 2: Client Credentials (M2M)");
       console.log("  4) Run Grant 3: Refresh Rotation + Reuse Breach Lockdown + GC");
       console.log("  5) Run Grant 4: Privacy-Hardened Device Flow (0-ETH IoT)");
-      console.log("  6) Run ALL 4 Grant Types End-to-End");
+      console.log("  6) Run ALL Flows (Blockchain Login + Passkey/MFA + 4 OAuth Grants)");
+      console.log("  7) Run Blockchain Login Only (Passkey P-256 + MFA AAL3 + Global Logout + OIDC)");
       console.log("  0) Exit");
 
-      const choice = (await rl.question("\nChoice [0-6]: ")).trim();
+      const choice = (await rl.question("\nChoice [0-7]: ")).trim();
       if (choice === "0" || choice.toLowerCase() === "q") break;
 
       try {
@@ -188,11 +252,13 @@ async function main() {
           lastRefreshTokenId = "";
         } else if (choice === "5") await runGrant4(sdk);
         else if (choice === "6") {
+          await runBlockchainLoginDemo(sdk);
           const r = await runGrant1(sdk);
           await runGrant2(sdk);
           await runGrant3(sdk, r.refreshTokenId);
           await runGrant4(sdk);
-        } else console.log("  Invalid selection.");
+        } else if (choice === "7") await runBlockchainLoginDemo(sdk);
+        else console.log("  Invalid selection.");
       } catch (err: unknown) {
         console.error("  ERROR:", err instanceof Error ? err.message : String(err));
       }
