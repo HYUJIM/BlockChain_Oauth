@@ -9,6 +9,7 @@ import {SignatureChecker} from "@openzeppelin/contracts/utils/cryptography/Signa
 import {IOAuthTokenManager} from "./interfaces/IOAuthTokenManager.sol";
 import {IOAuthClientRegistry} from "./interfaces/IOAuthClientRegistry.sol";
 import {IOAuthScopeRegistry} from "./interfaces/IOAuthScopeRegistry.sol";
+import {IOnChainIdentityRegistry} from "./interfaces/IOnChainIdentityRegistry.sol";
 import {OAuthConstants} from "./interfaces/IOAuthTypes.sol";
 import {OAuthErrors} from "./libraries/OAuthErrors.sol";
 
@@ -78,7 +79,10 @@ contract OAuthTokenManager is
 
     mapping(address cnfKey => mapping(uint256 nonce => bool)) private _usedPopNonces;
 
-    uint256[40] private __gap;
+    // Optional cross-layer Identity/Freeze/Deactivation oracle (uses 1 slot from __gap for UUPS compatibility)
+    IOnChainIdentityRegistry public identityRegistry;
+
+    uint256[39] private __gap;
 
     /// @custom:oz-upgrades-unsafe-allow constructor
     constructor() {
@@ -114,7 +118,11 @@ contract OAuthTokenManager is
     }
 
     function contractVersion() public pure virtual returns (string memory) {
-        return "2.1.0";
+        return "2.2.0";
+    }
+
+    function setIdentityRegistry(address identityRegistry_) external onlyRole(DEFAULT_ADMIN_ROLE) {
+        identityRegistry = IOnChainIdentityRegistry(identityRegistry_);
     }
 
     function mintTokenSet(
@@ -134,6 +142,13 @@ contract OAuthTokenManager is
         }
         if (accessTtl == 0) revert OAuthErrors.InvalidRequest("zero_access_ttl");
         if (issueRefreshToken && refreshTtl == 0) revert OAuthErrors.InvalidRequest("zero_refresh_ttl");
+        // AUTH-SEC-8 FIX: Block minting new OAuth tokens for frozen/revoked identities
+        if (
+            address(identityRegistry) != address(0) &&
+            !identityRegistry.isOwnerUsableForIssuedAt(subject, uint64(block.timestamp))
+        ) {
+            revert OAuthErrors.UnauthorizedCaller(subject);
+        }
 
         bytes32 familyId = keccak256(
             abi.encodePacked(block.chainid, address(this), "FAMILY", ++_familyNonce, clientId, subject)
@@ -323,9 +338,11 @@ contract OAuthTokenManager is
                 bool isFamilyDead = _revokedFamilies[token.familyId];
                 bool isEpochRevoked = token.clientEpoch != clientRevocationEpoch[token.clientId] ||
                     token.userClientEpoch != userClientRevocationEpoch[token.subject][token.clientId];
+                bool isIdentityRevoked = address(identityRegistry) != address(0) &&
+                    !identityRegistry.isOwnerUsableForIssuedAt(token.subject, token.issuedAt);
                 bool canPrune = token.tokenType == TokenType.ACCESS
-                    ? (isExpired || token.revoked || isFamilyDead || isEpochRevoked)
-                    : (isExpired || isFamilyDead || isEpochRevoked);
+                    ? (isExpired || token.revoked || isFamilyDead || isEpochRevoked || isIdentityRevoked)
+                    : (isExpired || isFamilyDead || isEpochRevoked || isIdentityRevoked);
 
                 if (canPrune) {
                     bytes32[] storage scopes = _tokenScopeList[tokenId];
@@ -542,6 +559,13 @@ contract OAuthTokenManager is
         if (token.expiresAt <= block.timestamp) return false;
         if (token.clientEpoch != clientRevocationEpoch[token.clientId]) return false;
         if (token.userClientEpoch != userClientRevocationEpoch[token.subject][token.clientId]) return false;
+        // AUTH-SEC-3, 4, 7 FIX: Enforce live account freeze, GDPR deactivation, and owner key rotation/recovery
+        if (
+            address(identityRegistry) != address(0) &&
+            !identityRegistry.isOwnerUsableForIssuedAt(token.subject, token.issuedAt)
+        ) {
+            return false;
+        }
         return true;
     }
 

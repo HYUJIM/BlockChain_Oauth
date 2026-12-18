@@ -16,9 +16,16 @@ const CLIENT_TYPE_PUBLIC = 1;
 
 const DEPLOY_MODE = (process.env.DEPLOY_MODE ?? "dev").toLowerCase();
 const OPEN_REGISTRATION = process.env.OPEN_REGISTRATION === "true"; // Production default: false!
+const OPEN_IDENTITY_REGISTRATION = process.env.OPEN_IDENTITY_REGISTRATION
+  ? process.env.OPEN_IDENTITY_REGISTRATION === "true"
+  : DEPLOY_MODE === "dev"; // Production default: false (blocks zero-gas handle squatting)!
 const TIMELOCK_MIN_DELAY = BigInt(
   process.env.TIMELOCK_MIN_DELAY ?? (DEPLOY_MODE === "prod" ? "86400" : "60")
 );
+const MIN_RECOVERY_DELAY = BigInt(
+  process.env.MIN_RECOVERY_DELAY ?? (DEPLOY_MODE === "prod" ? "86400" : "60")
+);
+const DEFAULT_SESSION_TTL = BigInt(process.env.DEFAULT_SESSION_TTL ?? "3600");
 const MULTISIG_THRESHOLD = BigInt(process.env.MULTISIG_THRESHOLD ?? "2");
 
 // Default local dev governance addresses (overridden via env in production!)
@@ -69,6 +76,8 @@ async function isAlreadyDeployed(manifestPath: string): Promise<boolean> {
       existing?.contracts?.OAuthAuthorizationServer,
       existing?.contracts?.OAuthTokenManager,
       existing?.contracts?.SampleResourceVault,
+      existing?.contracts?.OnChainIdentityRegistry,
+      existing?.contracts?.OnChainSessionManager,
       existing?.governance?.OAuthTimelock,
       existing?.governance?.OAuthMultisig,
     ];
@@ -171,7 +180,7 @@ async function main() {
   // 2. UUPS Upgradeable Core OAuth 2.0 Proxies
   const srProxy = await deployUupsProxy("OAuthScopeRegistry", [deployer.address], txOpts);
   const scopeRegistry = await ethers.getContractAt("OAuthScopeRegistry", srProxy.proxyAddress);
-  console.log(`  [Core 1/5] OAuthScopeRegistry:      ${srProxy.proxyAddress} (impl ${srProxy.implementationAddress})`);
+  console.log(`  [Core 1/7] OAuthScopeRegistry:      ${srProxy.proxyAddress} (impl ${srProxy.implementationAddress})`);
 
   const crProxy = await deployUupsProxy(
     "OAuthClientRegistry",
@@ -179,7 +188,7 @@ async function main() {
     txOpts
   );
   const clientRegistry = await ethers.getContractAt("OAuthClientRegistry", crProxy.proxyAddress);
-  console.log(`  [Core 2/5] OAuthClientRegistry:     ${crProxy.proxyAddress} (impl ${crProxy.implementationAddress})`);
+  console.log(`  [Core 2/7] OAuthClientRegistry:     ${crProxy.proxyAddress} (impl ${crProxy.implementationAddress})`);
 
   const tmProxy = await deployUupsProxy(
     "OAuthTokenManager",
@@ -187,7 +196,7 @@ async function main() {
     txOpts
   );
   const tokenManager = await ethers.getContractAt("OAuthTokenManager", tmProxy.proxyAddress);
-  console.log(`  [Core 3/5] OAuthTokenManager:       ${tmProxy.proxyAddress} (impl ${tmProxy.implementationAddress})`);
+  console.log(`  [Core 3/7] OAuthTokenManager:       ${tmProxy.proxyAddress} (impl ${tmProxy.implementationAddress})`);
 
   const asProxy = await deployUupsProxy(
     "OAuthAuthorizationServer",
@@ -206,7 +215,7 @@ async function main() {
     txOpts
   );
   const authServer = await ethers.getContractAt("OAuthAuthorizationServer", asProxy.proxyAddress);
-  console.log(`  [Core 4/5] OAuthAuthorizationServer:${asProxy.proxyAddress} (impl ${asProxy.implementationAddress})`);
+  console.log(`  [Core 4/7] OAuthAuthorizationServer:${asProxy.proxyAddress} (impl ${asProxy.implementationAddress})`);
 
   // Wire AUTHORIZATION_SERVER_ROLE
   const authServerRole = await tokenManager.AUTHORIZATION_SERVER_ROLE();
@@ -218,7 +227,35 @@ async function main() {
   const vault = await VaultFactory.deploy(tmProxy.proxyAddress, txOpts);
   await vault.waitForDeployment();
   const vaultAddr = await vault.getAddress();
-  console.log(`  [Core 5/5] SampleResourceVault:     ${vaultAddr}`);
+  console.log(`  [Core 5/7] SampleResourceVault:     ${vaultAddr}`);
+
+  // 3B. On-Chain Blockchain Login, Passkey/WebAuthn (P-256), Social Recovery & OIDC Layer (UUPS)
+  const VerifierFactory = await ethers.getContractFactory("WebAuthnP256Verifier");
+  const webAuthnVerifier = await VerifierFactory.deploy(txOpts);
+  await webAuthnVerifier.waitForDeployment();
+  const webAuthnVerifierAddr = await webAuthnVerifier.getAddress();
+  console.log(`  [Auth Verifier] WebAuthnP256Verifier: ${webAuthnVerifierAddr}`);
+
+  const idProxy = await deployUupsProxy(
+    "OnChainIdentityRegistry",
+    [deployer.address, guardianAddress, webAuthnVerifierAddr, MIN_RECOVERY_DELAY, OPEN_IDENTITY_REGISTRATION],
+    txOpts
+  );
+  const identityRegistry = await ethers.getContractAt("OnChainIdentityRegistry", idProxy.proxyAddress);
+  console.log(`  [Core 6/7] OnChainIdentityRegistry: ${idProxy.proxyAddress} (impl ${idProxy.implementationAddress}, openReg=${OPEN_IDENTITY_REGISTRATION})`);
+
+  const smProxy = await deployUupsProxy(
+    "OnChainSessionManager",
+    [deployer.address, guardianAddress, idProxy.proxyAddress, tmProxy.proxyAddress, DEFAULT_SESSION_TTL],
+    txOpts
+  );
+  const sessionManager = await ethers.getContractAt("OnChainSessionManager", smProxy.proxyAddress);
+  console.log(`  [Core 7/7] OnChainSessionManager:   ${smProxy.proxyAddress} (impl ${smProxy.implementationAddress})`);
+
+  // Wire bidirectional session wipe hook + cross-layer OAuth TokenManager identity freeze/deactivation kill-switch
+  await (await identityRegistry.setSessionManager(smProxy.proxyAddress, txOpts)).wait();
+  await (await tokenManager.setIdentityRegistry(idProxy.proxyAddress, txOpts)).wait();
+  console.log(`  -> Wired OnChainSessionManager + OAuthTokenManager <-> OnChainIdentityRegistry kill-switch`);
 
   // 4. Seed canonical OAuth 2.0 scopes
   console.log(`[deploy-oauth] Seeding ${DEFAULT_SCOPES.length} canonical OAuth 2.0 scopes...`);
@@ -297,19 +334,16 @@ async function main() {
     };
   }
 
-  // 6. Seed encrypted (zero-PII) sample commitment for Alice in dev mode
+  // 6. Seed encrypted (zero-PII) sample commitment & on-chain identity for Alice in dev mode
   if (DEPLOY_MODE === "dev") {
-    console.log(`[deploy-oauth] Seeding Alice's encrypted (zero-PII) vault commitment...`);
+    console.log(`[deploy-oauth] Seeding Alice's encrypted (zero-PII) vault commitment & on-chain identity...`);
     const aliceWallet = new ethers.Wallet(DEFAULT_DEV_ALICE_KEY, ethers.provider);
     const profileHash = ethers.keccak256(ethers.toUtf8Bytes("alice-encrypted-profile-v1"));
+    const profileUri = "ipfs://bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
     await (
       await vault
         .connect(aliceWallet)
-        .setProfileCommitment(
-          profileHash,
-          "ipfs://bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
-          txOpts
-        )
+        .setProfileCommitment(profileHash, profileUri, txOpts)
     ).wait();
     const entryHash = ethers.keccak256(ethers.toUtf8Bytes("alice-genesis-ciphertext-v1"));
     await (
@@ -317,6 +351,12 @@ async function main() {
         .connect(aliceWallet)
         .addOwnEncryptedEntry(entryHash, ethers.toUtf8Bytes("aes256gcm:v1:genesis-encrypted-payload"), txOpts)
     ).wait();
+    await (
+      await identityRegistry
+        .connect(aliceWallet)
+        .registerIdentity("alice", profileHash, profileUri, txOpts)
+    ).wait();
+    console.log(`  -> Registered dev on-chain identity 'alice' (${aliceWallet.address})`);
   }
 
   // 7. CRITICAL SECURITY HANDOFF: Transfer ALL Admin & Upgrader roles to OAuthTimelock & RENOUNCE deployer EOA!
@@ -329,6 +369,8 @@ async function main() {
     ["OAuthClientRegistry", clientRegistry, [await clientRegistry.CLIENT_ADMIN_ROLE()]],
     ["OAuthTokenManager", tokenManager, [await tokenManager.REVOKER_ROLE()]],
     ["OAuthAuthorizationServer", authServer, [await authServer.SERVER_ADMIN_ROLE()]],
+    ["OnChainIdentityRegistry", identityRegistry, [await identityRegistry.IDENTITY_ADMIN_ROLE()]],
+    ["OnChainSessionManager", sessionManager, [await sessionManager.SESSION_ADMIN_ROLE()]],
   ] as const) {
     await (await contract.grantRole(DEFAULT_ADMIN, timelockAddr, txOpts)).wait();
     await (await contract.grantRole(UPGRADER, timelockAddr, txOpts)).wait();
@@ -356,10 +398,12 @@ async function main() {
       governance: `${MULTISIG_THRESHOLD}-of-${multisigOwners.length} Multisig + Timelock (${TIMELOCK_MIN_DELAY}s delay)`,
       deployerAdminRenounced: true,
       openRegistration: OPEN_REGISTRATION,
+      openIdentityRegistration: OPEN_IDENTITY_REGISTRATION,
       p2pNodePermissioning: true,
       rpcAdminApiDisabled: true,
       zeroPiiOnChain: true,
       privateKeysEmbedded: false,
+      blockchainAuthLayer: "SIWE/EIP-712 + WebAuthn Passkey (P-256) + Dual-Factor MFA + Social Recovery + OIDC",
     },
     network: {
       name: networkConfig.networkName,
@@ -385,12 +429,17 @@ async function main() {
       OAuthTokenManager: tmProxy.proxyAddress,
       OAuthAuthorizationServer: asProxy.proxyAddress,
       SampleResourceVault: vaultAddr,
+      WebAuthnP256Verifier: webAuthnVerifierAddr,
+      OnChainIdentityRegistry: idProxy.proxyAddress,
+      OnChainSessionManager: smProxy.proxyAddress,
     },
     implementations: {
       OAuthScopeRegistry: srProxy.implementationAddress,
       OAuthClientRegistry: crProxy.implementationAddress,
       OAuthTokenManager: tmProxy.implementationAddress,
       OAuthAuthorizationServer: asProxy.implementationAddress,
+      OnChainIdentityRegistry: idProxy.implementationAddress,
+      OnChainSessionManager: smProxy.implementationAddress,
     },
     abis: {
       OAuthMultisig: readArtifactAbi("governance/OAuthMultisig.sol", "OAuthMultisig"),
@@ -400,6 +449,8 @@ async function main() {
       OAuthTokenManager: readArtifactAbi("OAuthTokenManager.sol", "OAuthTokenManager"),
       OAuthAuthorizationServer: readArtifactAbi("OAuthAuthorizationServer.sol", "OAuthAuthorizationServer"),
       SampleResourceVault: readArtifactAbi("resource/SampleResourceVault.sol", "SampleResourceVault"),
+      OnChainIdentityRegistry: readArtifactAbi("auth/OnChainIdentityRegistry.sol", "OnChainIdentityRegistry"),
+      OnChainSessionManager: readArtifactAbi("auth/OnChainSessionManager.sol", "OnChainSessionManager"),
     },
     scopes: seededScopes,
     clients: clientsSummary,
