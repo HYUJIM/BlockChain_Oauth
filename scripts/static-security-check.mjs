@@ -58,6 +58,8 @@ const coreUpgradeables = [
   "OAuthClientRegistry.sol",
   "OAuthTokenManager.sol",
   "OAuthAuthorizationServer.sol",
+  "OnChainIdentityRegistry.sol",
+  "OnChainSessionManager.sol",
 ];
 
 for (const file of solFiles) {
@@ -116,11 +118,75 @@ check(
 );
 check(
   "OAuthTokenManager protects consumed unexpired refresh tokens during GC pruning",
-  /:\s*\(isExpired \|\| isFamilyDead \|\| isEpochRevoked\);/.test(tokenMgrSrc)
+  /:\s*\(isExpired \|\| isFamilyDead \|\| isEpochRevoked \|\| isIdentityRevoked\);/.test(tokenMgrSrc)
 );
 check(
   "OAuthClientRegistry blocks rotateAuthKey on PUBLIC clients (SEC-5)",
   /function rotateAuthKey[\s\S]*?client\.clientType != ClientType\.CONFIDENTIAL/.test(clientRegSrc)
+);
+
+// On-Chain Blockchain Login / Passkey / Social Recovery / OIDC invariants
+const identityRegSrc = fs.readFileSync(path.join(rootDir, "contracts/auth/OnChainIdentityRegistry.sol"), "utf8");
+const sessionMgrSrc = fs.readFileSync(path.join(rootDir, "contracts/auth/OnChainSessionManager.sol"), "utf8");
+const webAuthnVerifierSrc = fs.readFileSync(path.join(rootDir, "contracts/auth/WebAuthnP256Verifier.sol"), "utf8");
+
+check(
+  "WebAuthnP256Verifier & OnChainIdentityRegistry validate secp256r1 curve point via P256.isValidPublicKey",
+  /P256\.isValidPublicKey\(qx, qy\)/.test(webAuthnVerifierSrc) &&
+  /webAuthnVerifier\.isValidPublicKey\(qx, qy\)/.test(identityRegSrc)
+);
+check(
+  "WebAuthnP256Verifier enforces anti-phishing rpIdHash binding and UV=1 in WebAuthn.verify",
+  /actualRpIdHash != expectedRpIdHash[\s\S]*?WebAuthn\.verify\(challenge, auth, qx, qy, true\)/.test(webAuthnVerifierSrc) &&
+  /webAuthnVerifier\.verifyAssertion\(challenge, auth, pk\.qx, pk\.qy, pk\.rpIdHash\)/.test(identityRegSrc)
+);
+check(
+  "OnChainIdentityRegistry enforces dynamic current-guardian counting & Timelock in executeRecovery",
+  /function executeRecovery[\s\S]*?block\.timestamp < req\.executeAfter[\s\S]*?getValidRecoveryApprovalCount\(recoveryId\)/.test(identityRegSrc)
+);
+check(
+  "OnChainIdentityRegistry revokes ALL old/backdoor passkeys atomically in executeRecovery (AUTH-SEC-2)",
+  /function executeRecovery[\s\S]*?_revokeAllPasskeysInternal\(req\.identityId\)/.test(identityRegSrc)
+);
+check(
+  "OnChainIdentityRegistry gates self-registration via openIdentityRegistration & reserved handles (AUTH-SEC-1)",
+  /openIdentityRegistration[\s\S]*?_isReservedHandle\(handleHash\)/.test(identityRegSrc)
+);
+check(
+  "OnChainIdentityRegistry tracks _ownerRevokedBefore for GDPR deactivation & key rotation (AUTH-SEC-4/7)",
+  /function deactivateAccount[\s\S]*?_ownerRevokedBefore\[rec\.owner\] = nowTs/.test(identityRegSrc) &&
+  /function isOwnerUsableForIssuedAt[\s\S]*?_ownerRevokedBefore\[owner\]/.test(identityRegSrc)
+);
+check(
+  "OnChainIdentityRegistry caps recovery initiation to 1 per guardian per epoch & enforces expiry (AUTH-SEC-9)",
+  /_guardianInitiatedInEpoch\[identityId\]\[rec\.recoveryEpoch\]\[msg\.sender\]/.test(identityRegSrc) &&
+  /RECOVERY_REQUEST_EXPIRY/.test(identityRegSrc)
+);
+check(
+  "OAuthTokenManager enforces live IdentityRegistry freeze/deactivation kill-switch (AUTH-SEC-3/8)",
+  /identityRegistry\.isOwnerUsableForIssuedAt\(token\.subject, token\.issuedAt\)/.test(tokenMgrSrc) &&
+  /identityRegistry\.isOwnerUsableForIssuedAt\(subject, uint64\(block\.timestamp\)\)/.test(tokenMgrSrc)
+);
+check(
+  "OnChainSessionManager checks isOwnerUsableForIssuedAt before OIDC unregistered fallback (AUTH-SEC-4)",
+  /function getOidcClaimsForOAuthToken[\s\S]*?identityRegistry\.isOwnerUsableForIssuedAt\(info\.subject, info\.issuedAt\)/.test(sessionMgrSrc)
+);
+const adapterSrc = fs.readFileSync(path.join(rootDir, "adapter/server.ts"), "utf8");
+check(
+  "HTTP Adapter enforces cryptographic PoP by default on /oauth/userinfo & /auth/verify-session (AUTH-SEC-6)",
+  /ALLOW_UNSIGNED_INTERNAL_LOOKUP/.test(adapterSrc) && /error: "pop_required"/.test(adapterSrc)
+);
+check(
+  "OnChainIdentityRegistry prevents compromised owner from unfreezing Guardian freeze",
+  /if \(rec\.frozenByGuardian\)[\s\S]*?if \(!isAdmin\) revert/.test(identityRegSrc)
+);
+check(
+  "OnChainSessionManager enforces live identity status, freeze & ownerSnapshot check in verifySession",
+  /function verifySession[\s\S]*?!id\.active \|\| id\.frozen \|\| id\.owner != rec\.ownerSnapshot/.test(sessionMgrSrc)
+);
+check(
+  "OnChainSessionManager blocks single-factor login when mfaRequired is enabled",
+  /function loginWithPasskey[\s\S]*?if \(id\.mfaRequired\) revert OnChainAuthErrors\.MfaRequired/.test(sessionMgrSrc)
 );
 
 // Infrastructure invariants

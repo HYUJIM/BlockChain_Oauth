@@ -29,6 +29,7 @@ import {
   TX_OPTS,
 } from "../../sdk/src/oauthClient";
 import { getDevWallet } from "../../sdk/src/devKeyring";
+import { OnChainAuthClient, generatePasskeyKeyPair } from "../../sdk/src/authClient";
 import { createStatelessOAuthAdapter } from "../../adapter/server";
 
 const SKIP_BFT_KILL = process.env.SKIP_BFT_FAILOVER === "true";
@@ -98,17 +99,29 @@ async function run() {
   // Verify deployer EOA has ZERO admin roles & openRegistration is FALSE
   const DEFAULT_ADMIN = await sdk.authServer.DEFAULT_ADMIN_ROLE();
   assert.equal(await sdk.authServer.hasRole(DEFAULT_ADMIN, deployer.address), false, "Deployer must NOT retain admin");
+  assert.equal(await sdk.identityRegistry.hasRole(DEFAULT_ADMIN, deployer.address), false, "Deployer must NOT retain identity admin");
+  assert.equal(await sdk.sessionManager.hasRole(DEFAULT_ADMIN, deployer.address), false, "Deployer must NOT retain session admin");
   assert.equal(
     await sdk.authServer.hasRole(DEFAULT_ADMIN, sdk.manifest.governance.OAuthTimelock),
     true,
     "OAuthTimelock must own DEFAULT_ADMIN_ROLE"
+  );
+  assert.equal(
+    await sdk.identityRegistry.hasRole(DEFAULT_ADMIN, sdk.manifest.governance.OAuthTimelock),
+    true,
+    "OAuthTimelock must own IdentityRegistry DEFAULT_ADMIN_ROLE"
+  );
+  assert.equal(
+    await sdk.sessionManager.hasRole(DEFAULT_ADMIN, sdk.manifest.governance.OAuthTimelock),
+    true,
+    "OAuthTimelock must own SessionManager DEFAULT_ADMIN_ROLE"
   );
   assert.equal(await sdk.clientRegistry.openRegistration(), false, "openRegistration must be false by default");
   assert.equal(await sdk.authServer.hasRole(await sdk.authServer.GUARDIAN_ROLE(), guardian.address), true);
   const meta = await sdk.getServerMetadata();
   assert.equal(meta.protocolVersion, "2.1.0");
   console.log(
-    `  [PASS 1/8] Production Security Audit (Zero Keys in Manifest, ADMIN/TXPOOL Blocked, Timelock Owned, Block #${health.blockNumber})`
+    `  [PASS 1/9] Production Security Audit (Zero Keys in Manifest, ADMIN/TXPOOL Blocked, Timelock Owned All 6 UUPS Proxies, Block #${health.blockNumber})`
   );
 
   // 2. Grant 1A: Direct Auth Code + PKCE S256 + Privacy-Preserving Encrypted Vault + Storage Pruning
@@ -118,7 +131,7 @@ async function run() {
     cnfKey: client.address,
     redirectUri,
     codeChallenge: pkce1.codeChallenge,
-    scopes: ["profile:read", "vault:read", "vault:write", "offline_access"],
+    scopes: ["openid", "profile:read", "vault:read", "vault:write", "offline_access"],
     state: "prod-e2e-direct",
   });
   const tokens1 = await sdk.exchangeAuthorizationCode(client, auth1.authCodeId, pkce1.codeVerifier, redirectUri);
@@ -148,7 +161,7 @@ async function run() {
     eveBlocked = true;
   }
   assert.equal(eveBlocked, true, "Eve MUST be blocked from stolen token");
-  console.log("  [PASS 2/8] Grant 1A: Direct Auth Code + PKCE + Encrypted Vault + AuthCode GC + Stolen Token Blocked");
+  console.log("  [PASS 2/9] Grant 1A: Direct Auth Code + PKCE + Encrypted Vault + AuthCode GC + Stolen Token Blocked");
 
   // 3. Grant 1B: EIP-712 Consent + 0-ETH Ephemeral Public Client + Relayed EIP-712 PoP + GDPR Right-to-Erasure
   const pkce2 = generatePkcePair();
@@ -200,7 +213,7 @@ async function run() {
     tokens2.accessTokenId
   );
   assert.equal(erasedProfile.exists, false, "GDPR eraseOwnData must remove active profile commitment");
-  console.log("  [PASS 3/8] Grant 1B: EIP-712 Consent + 0-ETH Public Client + Relayed PoP + GDPR Right-to-Erasure");
+  console.log("  [PASS 3/9] Grant 1B: EIP-712 Consent + 0-ETH Public Client + Relayed PoP + GDPR Right-to-Erasure");
 
   // 4. Grant 2: Client Credentials (M2M)
   const m2m = await sdk.issueClientCredentialsToken(client, confClientId, ["service:metrics"]);
@@ -212,7 +225,7 @@ async function run() {
       TX_OPTS
     )
   ).wait();
-  console.log("  [PASS 4/8] Grant 2: Client Credentials (M2M) + On-Chain Service Telemetry");
+  console.log("  [PASS 4/9] Grant 2: Client Credentials (M2M) + On-Chain Service Telemetry");
 
   // 5. Grant 3: Refresh Rotation + No-Revert Reuse Breach Lockdown + Storage Pruning
   const rot = await sdk.refreshAccessToken(client, tokens1.refreshTokenId, ["profile:read", "offline_access"]);
@@ -222,18 +235,70 @@ async function run() {
   assert.equal((await sdk.introspect(rot.accessTokenId)).active, false);
   await sdk.pruneExpiredTokens(eve, [tokens1.refreshTokenId, rot.accessTokenId, rot.refreshTokenId]);
   assert.equal(await sdk.tokenManager.isFamilyRevoked(breach.familyId), true, "Family tombstone MUST survive GC");
-  console.log("  [PASS 5/8] Grant 3: Refresh Rotation + RFC 9700 Breach Lockdown + Token GC");
+  console.log("  [PASS 5/9] Grant 3: Refresh Rotation + RFC 9700 Breach Lockdown + Token GC");
 
   // 6. Grant 4: Privacy-Hardened Device Grant (Hash-Only UserCode + Anti-Phishing Confirmation)
   const iotWallet = ethers.Wallet.createRandom().connect(sdk.provider);
-  const devScopes = ["profile:read", "offline_access"];
+  const devScopes = ["openid", "profile:read", "offline_access"];
   const devReq = await sdk.requestDeviceCode(iotWallet, pubClientId, devScopes);
   await sdk.approveDeviceCode(alice, devReq.userCode, pubClientId, devScopes);
   const devTokens = await sdk.exchangeDeviceCode(iotWallet, devReq.deviceCode);
   assert.equal((await sdk.introspect(devTokens.accessTokenId)).active, true);
-  console.log(`  [PASS 6/8] Grant 4: Privacy Device Flow (Hash-Only UserCode + Anti-Phishing Verified)`);
+  console.log(`  [PASS 6/9] Grant 4: Privacy Device Flow (Hash-Only UserCode + Anti-Phishing Verified)`);
 
-  // 7. Stateless HTTP OAuth 2.0 Standards Adapter (RFC 8414 & RFC 7662 over HTTP -> On-Chain)
+  // 7. 100% On-Chain Blockchain Login Layer (Real P-256 Passkey + Dual-Factor MFA AAL3 + O(1) Global Logout + Session GC)
+  const authSdk = new OnChainAuthClient(sdk);
+  const loginUser = ethers.Wallet.createRandom().connect(sdk.provider);
+  const loginHandle = `e2e_${Date.now().toString(36).slice(-6)}`;
+  const passkey = generatePasskeyKeyPair("sso.besu.local");
+  const regId = await authSdk.registerIdentityWithPasskey(
+    loginUser,
+    loginHandle,
+    passkey,
+    "Live-Besu-Passkey",
+    ethers.keccak256(ethers.toUtf8Bytes("live-enc-profile")),
+    "ipfs://live-enc-profile"
+  );
+  const dev1Key = ethers.Wallet.createRandom().connect(sdk.provider);
+  const pkSess = await authSdk.loginWithPasskey(
+    relayer,
+    regId.identityId,
+    passkey,
+    dev1Key.address,
+    "portal.besu.local",
+    "Browser-Passkey"
+  );
+  const pkCheck = await authSdk.verifySession(pkSess.sessionId, "portal.besu.local");
+  assert.equal(pkCheck.active, true, "Passkey P-256 session MUST be active on live Besu QBFT");
+  assert.equal(pkCheck.authMethod, 1);
+
+  await authSdk.setMfaRequired(loginUser, true);
+  const dev2Key = ethers.Wallet.createRandom().connect(sdk.provider);
+  const mfaSess = await authSdk.loginWithMfa(
+    loginUser,
+    relayer,
+    regId.identityId,
+    passkey,
+    dev2Key.address,
+    "admin.besu.local",
+    "Workstation-MFA"
+  );
+  const mfaClaims = await authSdk.getOidcClaims(mfaSess.sessionId, "admin.besu.local");
+  assert.equal(mfaClaims.active, true);
+  assert.equal(mfaClaims.acr, "urn:besu:acr:aal3:mfa");
+  assert.equal(mfaClaims.handle, loginHandle);
+
+  // Build Session PoP assertion for HTTP /auth/verify-session test below
+  const { pop: sessPop, signature: sessPopSig } = await authSdk.buildSessionPop(
+    dev2Key,
+    mfaSess.sessionId,
+    "admin.besu.local",
+    "GET:/api/secret",
+    BigInt(Date.now())
+  );
+  console.log(`  [PASS 7/9] On-Chain Login Layer: Real WebAuthn P-256 Passkey + Dual-Factor MFA (AAL3) Verified Live`);
+
+  // 8. Stateless HTTP OAuth 2.0 + OpenID Connect (OIDC) Standards Adapter (RFC 8414, OIDC Discovery, UserInfo, Introspect, Verify-Session)
   const adapterServer = createStatelessOAuthAdapter(sdk);
   await new Promise<void>((resolve) => adapterServer.listen(0, "127.0.0.1", resolve));
   try {
@@ -247,6 +312,94 @@ async function run() {
     assert.equal(wellKnown.protocol_version, "2.1.0");
     assert.deepEqual(wellKnown.code_challenge_methods_supported, ["S256"]);
 
+    const oidcDiscRes = await fetch(`${baseUrl}/.well-known/openid-configuration`);
+    assert.equal(oidcDiscRes.status, 200);
+    const oidcDisc = (await oidcDiscRes.json()) as { did_method_supported: string; acr_values_supported: string[] };
+    assert.equal(oidcDisc.did_method_supported, "did:besu:13370");
+    assert.ok(oidcDisc.acr_values_supported.includes("urn:besu:acr:aal3:mfa"));
+
+    // AUTH-SEC-6: Scraped unsigned Bearer tokenId or raw sessionId MUST be rejected with 401 pop_required!
+    const scrapedBearerRes = await fetch(`${baseUrl}/oauth/userinfo`, {
+      headers: { Authorization: `Bearer ${devTokens.accessTokenId}` },
+    });
+    assert.equal(scrapedBearerRes.status, 401, "Unsigned Bearer /oauth/userinfo MUST be blocked by AUTH-SEC-6!");
+    const scrapedSessRes = await fetch(`${baseUrl}/auth/verify-session`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sessionId: mfaSess.sessionId }),
+    });
+    assert.equal(scrapedSessRes.status, 401, "Unsigned /auth/verify-session MUST be blocked by AUTH-SEC-6!");
+
+    // OIDC UserInfo via cryptographic OAuth 2.0 DPoP (signed by iotWallet cnfKey + `openid` scope)
+    const { pop: oidcAtPop, signature: oidcAtPopSig } = await sdk.buildVaultPopAssertion(
+      iotWallet,
+      devTokens.accessTokenId,
+      BigInt(Date.now())
+    );
+    const userInfoTokenRes = await fetch(`${baseUrl}/oauth/userinfo`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        pop: {
+          tokenId: oidcAtPop.tokenId,
+          targetResource: oidcAtPop.targetResource,
+          targetSelector: oidcAtPop.targetSelector,
+          nonce: oidcAtPop.nonce.toString(),
+          deadline: oidcAtPop.deadline.toString(),
+        },
+        signature: oidcAtPopSig,
+      }),
+    });
+    assert.equal(userInfoTokenRes.status, 200);
+    const uiToken = (await userInfoTokenRes.json()) as { sub: string; preferred_username: string; acr: string };
+    assert.equal(uiToken.preferred_username, "alice");
+    assert.equal(uiToken.sub, `did:besu:13370:${alice.address.toLowerCase()}`);
+
+    // OIDC UserInfo via cryptographic Session PoP Header (signed by dev2Key sessionKey)
+    const popHeaderB64 = Buffer.from(
+      JSON.stringify({
+        sessionId: sessPop.sessionId,
+        domainHash: sessPop.domainHash,
+        actionHash: sessPop.actionHash,
+        nonce: sessPop.nonce.toString(),
+        deadline: sessPop.deadline.toString(),
+      })
+    ).toString("base64url");
+    const userInfoSessRes = await fetch(`${baseUrl}/oauth/userinfo`, {
+      headers: { "X-Pop-Assertion": popHeaderB64, "X-Pop-Signature": sessPopSig },
+    });
+    assert.equal(userInfoSessRes.status, 200);
+    const uiSess = (await userInfoSessRes.json()) as { preferred_username: string; acr: string; mfa_enabled: boolean };
+    assert.equal(uiSess.preferred_username, loginHandle);
+    assert.equal(uiSess.acr, "urn:besu:acr:aal3:mfa");
+    assert.equal(uiSess.mfa_enabled, true);
+
+    // Stateless HTTP Session PoP verification
+    const verifySessRes = await fetch(`${baseUrl}/auth/verify-session`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        pop: {
+          sessionId: sessPop.sessionId,
+          domainHash: sessPop.domainHash,
+          actionHash: sessPop.actionHash,
+          nonce: sessPop.nonce.toString(),
+          deadline: sessPop.deadline.toString(),
+        },
+        signature: sessPopSig,
+      }),
+    });
+    assert.equal(verifySessRes.status, 200);
+    const verifySessJson = (await verifySessRes.json()) as { active: boolean; sub: string };
+    assert.equal(verifySessJson.active, true);
+    assert.equal(verifySessJson.sub, `did:besu:13370:${loginUser.address.toLowerCase()}`);
+
+    // O(1) Global Logout + Permissionless Session GC
+    await authSdk.logoutAllSessions(loginUser, regId.identityId);
+    assert.equal((await authSdk.verifySession(pkSess.sessionId, "portal.besu.local")).active, false);
+    assert.equal((await authSdk.verifySession(mfaSess.sessionId, "admin.besu.local")).active, false);
+    await authSdk.pruneExpiredSessions(eve, [pkSess.sessionId, mfaSess.sessionId]);
+
     const introRes = await fetch(`${baseUrl}/oauth/introspect`, {
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
@@ -257,16 +410,16 @@ async function run() {
     assert.equal(introJson.active, true);
     assert.equal(introJson.sub.toLowerCase(), alice.address.toLowerCase());
     assert.equal(introJson.token_type, "DPoP");
-    console.log("  [PASS 7/8] Stateless HTTP Standards Adapter (RFC 8414 & RFC 7662 Verified Over HTTP)");
+    console.log("  [PASS 8/9] Stateless HTTP OAuth 2.0 + OIDC Adapter (Discovery, UserInfo, Introspect, Verify-Session, O(1) Global Logout + GC)");
   } finally {
     await new Promise<void>((resolve) => adapterServer.close(() => resolve()));
   }
 
-  // 8. TRUE HA + BFT Failover: Stop PRIMARY `besu-validator-1` -> Nginx HA Gateway MUST fail over to validator-2..4!
+  // 9. TRUE HA + BFT Failover: Stop PRIMARY `besu-validator-1` -> Nginx HA Gateway MUST fail over to validator-2..4!
   if (SKIP_BFT_KILL) {
-    console.log("  [SKIP 8/8] HA+BFT primary failover skipped (SKIP_BFT_FAILOVER=true)");
+    console.log("  [SKIP 9/9] HA+BFT primary failover skipped (SKIP_BFT_FAILOVER=true)");
   } else {
-    console.log("  [TEST 8/8] Testing TRUE HA + BFT Failover: stopping PRIMARY besu-validator-1...");
+    console.log("  [TEST 9/9] Testing TRUE HA + BFT Failover: stopping PRIMARY besu-validator-1...");
     try {
       execSync("docker stop besu-validator-1", { stdio: "ignore" });
       await sleep(3000);
@@ -281,7 +434,7 @@ async function run() {
       const blockAfter = await sdk.provider.getBlockNumber();
       assert.ok(blockAfter > blockBefore, "QBFT must keep advancing blocks with validator-1 down");
       console.log(
-        `  [PASS 8/8] TRUE HA + BFT Failover Verified! (validator-1 DOWN: Nginx routed to backups, blocks ${blockBefore} -> ${blockAfter}, Guardian instant revoke active=false)`
+        `  [PASS 9/9] TRUE HA + BFT Failover Verified! (validator-1 DOWN: Nginx routed to backups, blocks ${blockBefore} -> ${blockAfter}, Guardian instant revoke active=false)`
       );
     } finally {
       execSync("docker start besu-validator-1", { stdio: "ignore" });
@@ -294,7 +447,7 @@ async function run() {
     }
   }
 
-  console.log("\n  ALL 8/8 PRODUCTION LIVE E2E, SECURITY & HA FAILOVER TESTS PASSED!\n");
+  console.log("\n  ALL 9/9 PRODUCTION LIVE E2E, OIDC/PASSKEY AUTH, SECURITY & HA FAILOVER TESTS PASSED!\n");
 }
 
 run().catch((err) => {

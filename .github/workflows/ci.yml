@@ -238,6 +238,14 @@ jobs:
           fi
           echo "[OK] Live monitor, GC worker, and zero-key backup verified."
 
+      - name: Build & verify Rust OIDC/OAuth Gateway + Security Monitor live against Besu QBFT
+        if: matrix.os == 'ubuntu-24.04'
+        run: |
+          set -euo pipefail
+          npm run rust:build
+          ./rust-services/target/release/rust-security-monitor --once
+          BENCH_REQUESTS=100 BENCH_CONCURRENCY=16 npm run bench:adapter
+
       - name: Verify prod-mode genesis (zero dev accounts) & non-root Linux reset
         run: |
           set -euo pipefail

@@ -13,12 +13,91 @@
     g2: { m2mTokenId: null },
     g3: { previousRt: null, currentRt: null, currentAt: null, holderWallet: null },
     g4: { deviceWallet: null, deviceCode: null, userCode: null, scopes: [] },
+    auth: { identityId: null, passkey: null, activeSessionId: null, sessionWallet: null },
     activeAccessToken: null,
     activeAccessSigner: null,
     prunableAuthCodes: [],
     prunableTokens: [],
+    prunableSessions: [],
     pollTimer: null,
   };
+
+  const P256_N = 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551n;
+  const P256_HALF_N = P256_N >> 1n;
+
+  function bytesToBase64Url(bytes) {
+    let bin = "";
+    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+  }
+
+  function base64UrlToBytes32Hex(b64u) {
+    const pad = b64u.length % 4 === 0 ? "" : "=".repeat(4 - (b64u.length % 4));
+    const bin = atob(b64u.replace(/-/g, "+").replace(/_/g, "/") + pad);
+    const arr = new Uint8Array(32);
+    const offset = 32 - bin.length;
+    for (let i = 0; i < bin.length; i++) arr[offset + i] = bin.charCodeAt(i);
+    return ethers.hexlify(arr);
+  }
+
+  async function generateBrowserPasskey(rpId) {
+    if (!window.crypto || !window.crypto.subtle) {
+      throw new Error("Web Crypto P-256 Passkey는 HTTPS Secure Context(https://127.0.0.1:8443/dashboard/)에서 실행해야 합니다.");
+    }
+    const kp = await crypto.subtle.generateKey(
+      { name: "ECDSA", namedCurve: "P-256" },
+      true,
+      ["sign", "verify"]
+    );
+    const jwk = await crypto.subtle.exportKey("jwk", kp.publicKey);
+    const qx = base64UrlToBytes32Hex(jwk.x);
+    const qy = base64UrlToBytes32Hex(jwk.y);
+    const credBytes = new Uint8Array(32);
+    crypto.getRandomValues(credBytes);
+    const credentialId = bytesToBase64Url(credBytes);
+    const credentialIdHash = ethers.keccak256(ethers.toUtf8Bytes(credentialId));
+    const rpIdHash = ethers.sha256(ethers.toUtf8Bytes(rpId));
+    return { credentialId, credentialIdHash, rpId, rpIdHash, qx, qy, privateKey: kp.privateKey };
+  }
+
+  async function buildBrowserWebAuthnAssertion(passkey, challengeHex) {
+    const rpIdHashBytes = ethers.getBytes(passkey.rpIdHash);
+    const authData = new Uint8Array(37);
+    authData.set(rpIdHashBytes, 0);
+    authData[32] = 0x05; // UP (0x01) | UV (0x04)
+    authData[36] = 1;    // signCount = 1
+
+    const challengeB64Url = bytesToBase64Url(ethers.getBytes(challengeHex));
+    const clientDataJSON = JSON.stringify({
+      type: "webauthn.get",
+      challenge: challengeB64Url,
+      origin: window.location.origin,
+      crossOrigin: false,
+    });
+    const typeIndex = clientDataJSON.indexOf('"type":"webauthn.get"');
+    const challengeIndex = clientDataJSON.indexOf(`"challenge":"${challengeB64Url}"`);
+
+    const clientDataHash = ethers.getBytes(ethers.sha256(ethers.toUtf8Bytes(clientDataJSON)));
+    const payload = new Uint8Array(authData.length + clientDataHash.length);
+    payload.set(authData, 0);
+    payload.set(clientDataHash, authData.length);
+
+    // Web Crypto ECDSA returns raw IEEE P1363 (r || s), 64 bytes for P-256
+    const sigBuf = await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, passkey.privateKey, payload);
+    const sigBytes = new Uint8Array(sigBuf);
+    const rBig = BigInt(ethers.hexlify(sigBytes.slice(0, 32)));
+    let sBig = BigInt(ethers.hexlify(sigBytes.slice(32, 64)));
+    if (sBig > P256_HALF_N) sBig = P256_N - sBig;
+
+    return {
+      r: "0x" + rBig.toString(16).padStart(64, "0"),
+      s: "0x" + sBig.toString(16).padStart(64, "0"),
+      challengeIndex,
+      typeIndex,
+      authenticatorData: ethers.hexlify(authData),
+      clientDataJSON,
+    };
+  }
 
   const el = (id) => document.getElementById(id);
   const setStatus = (msg) => { el("live-status").textContent = msg; };
@@ -242,6 +321,12 @@
         tokenManager: new ethers.Contract(d.contracts.OAuthTokenManager, d.abis.OAuthTokenManager, provider),
         authServer: new ethers.Contract(d.contracts.OAuthAuthorizationServer, d.abis.OAuthAuthorizationServer, provider),
         vault: new ethers.Contract(d.contracts.SampleResourceVault, d.abis.SampleResourceVault, provider),
+        identityRegistry: d.contracts.OnChainIdentityRegistry
+          ? new ethers.Contract(d.contracts.OnChainIdentityRegistry, d.abis.OnChainIdentityRegistry, provider)
+          : null,
+        sessionManager: d.contracts.OnChainSessionManager
+          ? new ethers.Contract(d.contracts.OnChainSessionManager, d.abis.OnChainSessionManager, provider)
+          : null,
       };
 
       const chainId = Number.parseInt(chainHex, 16);
@@ -327,6 +412,8 @@
         tokenManagerProxy: meta.tokenManager,
         clientRegistryProxy: meta.clientRegistry,
         scopeRegistryProxy: meta.scopeRegistry,
+        identityRegistryProxy: state.deployment.contracts.OnChainIdentityRegistry || null,
+        sessionManagerProxy: state.deployment.contracts.OnChainSessionManager || null,
         sampleResourceVault: state.deployment.contracts.SampleResourceVault,
         pkceMethod: meta.pkceMethod,
       },
@@ -782,12 +869,375 @@
     } catch (err) { addLog("GDPR 삭제 실패", err.shortMessage || err.message, "danger"); }
   });
 
+  // ── Tab 0: 100% On-Chain Login / Passkey (WebAuthn P-256) / MFA / OIDC SSO ──
+  async function resolveCurrentIdentityId() {
+    requireSigner();
+    if (!state.contracts.identityRegistry) throw new Error("OnChainIdentityRegistry가 배포되지 않았습니다.");
+    const id = await state.contracts.identityRegistry.getIdentityIdByOwner(state.userAddress);
+    if (id === ethers.ZeroHash) throw new Error("먼저 Step 1에서 DID 신원을 등록하세요.");
+    state.auth.identityId = id;
+    return id;
+  }
+
+  el("form-auth-register").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      const signer = requireSigner();
+      const handle = el("auth-handle").value.trim().toLowerCase();
+      const rpId = window.location.hostname || "localhost";
+      const txOpts = state.userSignerKind.includes("EIP-1193") ? {} : TX_OPTS;
+      const metaHash = ethers.keccak256(ethers.toUtf8Bytes(`profile:${handle}`));
+
+      let tx;
+      let passkey = null;
+      if (window.crypto && window.crypto.subtle) {
+        passkey = await generateBrowserPasskey(rpId);
+        tx = await state.contracts.identityRegistry
+          .connect(signer)
+          .registerIdentityWithPasskey(
+            handle,
+            metaHash,
+            `ipfs://did-profile/${handle}`,
+            passkey.credentialIdHash,
+            passkey.qx,
+            passkey.qy,
+            passkey.rpIdHash,
+            "Browser-P256-Passkey",
+            txOpts
+          );
+      } else {
+        tx = await state.contracts.identityRegistry
+          .connect(signer)
+          .registerIdentity(handle, metaHash, `ipfs://did-profile/${handle}`, txOpts);
+      }
+      const rc = await tx.wait();
+      const ev = findEvent(rc, state.contracts.identityRegistry, "IdentityRegistered");
+      state.auth.identityId = ev.args.identityId;
+      if (passkey) state.auth.passkey = passkey;
+
+      const out = {
+        status: "IDENTITY_REGISTERED",
+        did: `did:besu:${state.deployment.network.chainId}:${state.userAddress.toLowerCase()}`,
+        identityId: ev.args.identityId,
+        handle: ev.args.handle,
+        passkeyRegistered: Boolean(passkey),
+        rpId: passkey ? passkey.rpId : null,
+        txHash: rc.hash,
+      };
+      el("auth-output").textContent = JSON.stringify(out, null, 2);
+      addLog("온체인 DID + Passkey 신원 등록 완료", out, "ok");
+    } catch (err) {
+      el("auth-output").textContent = "등록 실패: " + (err.shortMessage || err.message);
+      addLog("신원 등록 오류", err.shortMessage || err.message, "danger");
+    }
+  });
+
+  el("btn-auth-inspect").addEventListener("click", async () => {
+    try {
+      const identityId = await resolveCurrentIdentityId();
+      const id = await state.contracts.identityRegistry.getIdentity(identityId);
+      const passkeyIds = await state.contracts.identityRegistry.getPasskeyIds(identityId);
+      const epoch = await state.contracts.sessionManager.getSessionEpoch(identityId);
+      const out = {
+        did: `did:besu:${state.deployment.network.chainId}:${id.owner.toLowerCase()}`,
+        identityId: id.identityId,
+        handle: id.handle,
+        roles: id.roles.toString(),
+        active: id.active,
+        frozen: id.frozen,
+        mfaRequired: id.mfaRequired,
+        activePasskeyCount: Number(id.activePasskeyCount),
+        passkeyIds: Array.from(passkeyIds),
+        sessionEpoch: Number(epoch),
+      };
+      el("auth-output").textContent = JSON.stringify(out, null, 2);
+    } catch (err) {
+      el("auth-output").textContent = "조회 오류: " + (err.shortMessage || err.message);
+    }
+  });
+
+  el("btn-auth-add-passkey").addEventListener("click", async () => {
+    try {
+      const signer = requireSigner();
+      await resolveCurrentIdentityId();
+      const rpId = window.location.hostname || "localhost";
+      const passkey = await generateBrowserPasskey(rpId);
+      const txOpts = state.userSignerKind.includes("EIP-1193") ? {} : TX_OPTS;
+      const tx = await state.contracts.identityRegistry
+        .connect(signer)
+        .addPasskey(passkey.credentialIdHash, passkey.qx, passkey.qy, passkey.rpIdHash, `Passkey-${Date.now()}`, txOpts);
+      const rc = await tx.wait();
+      state.auth.passkey = passkey;
+      const out = { status: "PASSKEY_ADDED", credentialIdHash: passkey.credentialIdHash, rpId, txHash: rc.hash };
+      el("auth-output").textContent = JSON.stringify(out, null, 2);
+      addLog("P-256 Passkey 추가 등록 완료", out, "ok");
+    } catch (err) {
+      el("auth-output").textContent = "Passkey 추가 실패: " + (err.shortMessage || err.message);
+      addLog("Passkey 추가 오류", err.shortMessage || err.message, "danger");
+    }
+  });
+
+  el("btn-auth-toggle-mfa").addEventListener("click", async () => {
+    try {
+      const signer = requireSigner();
+      const identityId = await resolveCurrentIdentityId();
+      const current = await state.contracts.identityRegistry.getIdentity(identityId);
+      const next = !current.mfaRequired;
+      const txOpts = state.userSignerKind.includes("EIP-1193") ? {} : TX_OPTS;
+      const tx = await state.contracts.identityRegistry.connect(signer).setMfaRequired(next, txOpts);
+      const rc = await tx.wait();
+      const out = { status: "MFA_UPDATED", mfaRequired: next, txHash: rc.hash };
+      el("auth-output").textContent = JSON.stringify(out, null, 2);
+      addLog(`MFA (AAL3) 정책 ${next ? "활성화" : "비활성화"}`, out, "warn");
+    } catch (err) {
+      el("auth-output").textContent = "MFA 설정 실패: " + (err.shortMessage || err.message);
+      addLog("MFA 설정 오류", err.shortMessage || err.message, "danger");
+    }
+  });
+
+  el("btn-auth-login-siwe").addEventListener("click", async () => {
+    try {
+      const signer = requireSigner();
+      const identityId = await resolveCurrentIdentityId();
+      const domain = el("auth-domain").value.trim();
+      const domainHash = ethers.keccak256(ethers.toUtf8Bytes(domain));
+      const deviceLabelHash = ethers.keccak256(ethers.toUtf8Bytes("browser-siwe"));
+      const sessionWallet = ethers.Wallet.createRandom().connect(state.provider);
+      const relayer = ethers.Wallet.createRandom().connect(state.provider);
+      const nonce = await state.contracts.sessionManager.getLoginNonce(identityId);
+      const blk = await state.provider.getBlock("latest");
+      const ttl = 3600n;
+      const deadline = BigInt(blk.timestamp) + 300n;
+
+      const sig = await signer.signTypedData(
+        {
+          name: "OnChainSessionManager",
+          version: "1.0.0",
+          chainId: BigInt(state.deployment.network.chainId),
+          verifyingContract: state.deployment.contracts.OnChainSessionManager,
+        },
+        {
+          LoginWithSig: [
+            { name: "identityId", type: "bytes32" },
+            { name: "sessionKey", type: "address" },
+            { name: "domainHash", type: "bytes32" },
+            { name: "deviceLabelHash", type: "bytes32" },
+            { name: "nonce", type: "uint256" },
+            { name: "ttl", type: "uint64" },
+            { name: "deadline", type: "uint64" },
+          ],
+        },
+        { identityId, sessionKey: sessionWallet.address, domainHash, deviceLabelHash, nonce, ttl, deadline }
+      );
+
+      const tx = await state.contracts.sessionManager
+        .connect(relayer)
+        .loginWithSignature({ identityId, sessionKey: sessionWallet.address, domainHash, deviceLabelHash, ttl, deadline }, sig, TX_OPTS);
+      const rc = await tx.wait();
+      const ev = findEvent(rc, state.contracts.sessionManager, "SessionCreated");
+      state.auth.activeSessionId = ev.args.sessionId;
+      state.auth.sessionWallet = sessionWallet;
+      state.prunableSessions.push(ev.args.sessionId);
+
+      const out = { status: "SIWE_LOGIN_OK", authMethod: "WALLET_EIP712", domain, sessionId: ev.args.sessionId, sessionKey: sessionWallet.address, txHash: rc.hash };
+      el("auth-output").textContent = JSON.stringify(out, null, 2);
+      addLog("Wallet EIP-712 (SIWE) 로그인 성공", out, "ok");
+    } catch (err) {
+      el("auth-output").textContent = "SIWE 로그인 실패: " + (err.shortMessage || err.message);
+      addLog("SIWE 로그인 오류", err.shortMessage || err.message, "danger");
+    }
+  });
+
+  el("btn-auth-login-passkey").addEventListener("click", async () => {
+    try {
+      const identityId = await resolveCurrentIdentityId();
+      if (!state.auth.passkey) throw new Error("먼저 Step 1 또는 '새 P-256 Passkey 추가'로 브라우저 Passkey를 생성하세요.");
+      const domain = el("auth-domain").value.trim();
+      const domainHash = ethers.keccak256(ethers.toUtf8Bytes(domain));
+      const deviceLabelHash = ethers.keccak256(ethers.toUtf8Bytes("browser-passkey"));
+      const sessionWallet = ethers.Wallet.createRandom().connect(state.provider);
+      const relayer = ethers.Wallet.createRandom().connect(state.provider);
+      const nonce = await state.contracts.sessionManager.getLoginNonce(identityId);
+      const blk = await state.provider.getBlock("latest");
+      const ttl = 3600n;
+      const deadline = BigInt(blk.timestamp) + 300n;
+
+      const challenge = await state.contracts.sessionManager.computeWebAuthnLoginChallenge(
+        identityId,
+        state.auth.passkey.credentialIdHash,
+        sessionWallet.address,
+        domainHash,
+        deviceLabelHash,
+        nonce,
+        ttl,
+        deadline
+      );
+      const authAssertion = await buildBrowserWebAuthnAssertion(state.auth.passkey, challenge);
+      const tx = await state.contracts.sessionManager.connect(relayer).loginWithPasskey(
+        {
+          identityId,
+          credentialIdHash: state.auth.passkey.credentialIdHash,
+          sessionKey: sessionWallet.address,
+          domainHash,
+          deviceLabelHash,
+          ttl,
+          deadline,
+          auth: authAssertion,
+        },
+        TX_OPTS
+      );
+      const rc = await tx.wait();
+      const ev = findEvent(rc, state.contracts.sessionManager, "SessionCreated");
+      state.auth.activeSessionId = ev.args.sessionId;
+      state.auth.sessionWallet = sessionWallet;
+      state.prunableSessions.push(ev.args.sessionId);
+
+      const out = { status: "PASSKEY_LOGIN_OK", authMethod: "WEBAUTHN_P256", domain, sessionId: ev.args.sessionId, sessionKey: sessionWallet.address, txHash: rc.hash };
+      el("auth-output").textContent = JSON.stringify(out, null, 2);
+      addLog("WebAuthn Passkey (P-256) 온체인 로그인 성공", out, "ok");
+    } catch (err) {
+      el("auth-output").textContent = "Passkey 로그인 실패: " + (err.shortMessage || err.message);
+      addLog("Passkey 로그인 오류", err.shortMessage || err.message, "danger");
+    }
+  });
+
+  el("btn-auth-login-mfa").addEventListener("click", async () => {
+    try {
+      const signer = requireSigner();
+      const identityId = await resolveCurrentIdentityId();
+      if (!state.auth.passkey) throw new Error("MFA 로그인에는 등록된 브라우저 P-256 Passkey가 필요합니다.");
+      const domain = el("auth-domain").value.trim();
+      const domainHash = ethers.keccak256(ethers.toUtf8Bytes(domain));
+      const deviceLabelHash = ethers.keccak256(ethers.toUtf8Bytes("browser-mfa-aal3"));
+      const sessionWallet = ethers.Wallet.createRandom().connect(state.provider);
+      const relayer = ethers.Wallet.createRandom().connect(state.provider);
+      const nonce = await state.contracts.sessionManager.getLoginNonce(identityId);
+      const blk = await state.provider.getBlock("latest");
+      const ttl = 3600n;
+      const deadline = BigInt(blk.timestamp) + 300n;
+
+      const typedDomain = {
+        name: "OnChainSessionManager",
+        version: "1.0.0",
+        chainId: BigInt(state.deployment.network.chainId),
+        verifyingContract: state.deployment.contracts.OnChainSessionManager,
+      };
+      const mfaTypes = {
+        MfaLogin: [
+          { name: "identityId", type: "bytes32" },
+          { name: "credentialIdHash", type: "bytes32" },
+          { name: "sessionKey", type: "address" },
+          { name: "domainHash", type: "bytes32" },
+          { name: "deviceLabelHash", type: "bytes32" },
+          { name: "nonce", type: "uint256" },
+          { name: "ttl", type: "uint64" },
+          { name: "deadline", type: "uint64" },
+        ],
+      };
+      const mfaMsg = {
+        identityId,
+        credentialIdHash: state.auth.passkey.credentialIdHash,
+        sessionKey: sessionWallet.address,
+        domainHash,
+        deviceLabelHash,
+        nonce,
+        ttl,
+        deadline,
+      };
+      const walletSig = await signer.signTypedData(typedDomain, mfaTypes, mfaMsg);
+      const digest = ethers.TypedDataEncoder.hash(typedDomain, mfaTypes, mfaMsg);
+      const authAssertion = await buildBrowserWebAuthnAssertion(state.auth.passkey, digest);
+
+      const tx = await state.contracts.sessionManager.connect(relayer).loginWithMfa(
+        {
+          identityId,
+          credentialIdHash: state.auth.passkey.credentialIdHash,
+          sessionKey: sessionWallet.address,
+          domainHash,
+          deviceLabelHash,
+          ttl,
+          deadline,
+          auth: authAssertion,
+        },
+        walletSig,
+        TX_OPTS
+      );
+      const rc = await tx.wait();
+      const ev = findEvent(rc, state.contracts.sessionManager, "SessionCreated");
+      state.auth.activeSessionId = ev.args.sessionId;
+      state.auth.sessionWallet = sessionWallet;
+      state.prunableSessions.push(ev.args.sessionId);
+
+      const out = { status: "MFA_AAL3_LOGIN_OK", authMethod: "MFA_WALLET_PASSKEY", domain, sessionId: ev.args.sessionId, txHash: rc.hash };
+      el("auth-output").textContent = JSON.stringify(out, null, 2);
+      addLog("Dual-Factor MFA (AAL3) 온체인 로그인 성공", out, "ok");
+    } catch (err) {
+      el("auth-output").textContent = "MFA 로그인 실패: " + (err.shortMessage || err.message);
+      addLog("MFA 로그인 오류", err.shortMessage || err.message, "danger");
+    }
+  });
+
+  el("btn-auth-verify-oidc").addEventListener("click", async () => {
+    try {
+      if (!state.auth.activeSessionId) throw new Error("먼저 로그인 A/B/C 중 하나를 실행하세요.");
+      const domain = el("auth-domain").value.trim();
+      const domainHash = ethers.keccak256(ethers.toUtf8Bytes(domain));
+      const claims = await state.contracts.sessionManager.getOidcClaims(state.auth.activeSessionId, domainHash);
+      const out = {
+        active: claims.active,
+        sub: claims.active ? `did:besu:${state.deployment.network.chainId}:${claims.owner.toLowerCase()}` : null,
+        preferred_username: claims.handle,
+        identityId: claims.identityId,
+        roles: claims.roles.toString(),
+        acr: claims.acr,
+        mfaEnabled: claims.mfaEnabled,
+        authTime: Number(claims.authTime),
+        expiresAt: Number(claims.expiresAt),
+      };
+      el("auth-output").textContent = JSON.stringify(out, null, 2);
+      addLog("Zero-Gas OIDC Claims 조회", out, claims.active ? "ok" : "warn");
+    } catch (err) {
+      el("auth-output").textContent = "검증 실패: " + (err.shortMessage || err.message);
+    }
+  });
+
+  el("btn-auth-logout-one").addEventListener("click", async () => {
+    try {
+      if (!state.auth.activeSessionId) throw new Error("활성 세션이 없습니다.");
+      const signer = state.auth.sessionWallet || requireSigner();
+      const txOpts = signer === state.userSigner && state.userSignerKind.includes("EIP-1193") ? {} : TX_OPTS;
+      const tx = await state.contracts.sessionManager.connect(signer).logoutSession(state.auth.activeSessionId, txOpts);
+      const rc = await tx.wait();
+      const out = { status: "SESSION_LOGGED_OUT", sessionId: state.auth.activeSessionId, txHash: rc.hash };
+      el("auth-output").textContent = JSON.stringify(out, null, 2);
+      addLog("단일 기기 로그아웃 완료", out, "warn");
+    } catch (err) {
+      el("auth-output").textContent = "로그아웃 실패: " + (err.shortMessage || err.message);
+    }
+  });
+
+  el("btn-auth-logout-all").addEventListener("click", async () => {
+    try {
+      const signer = requireSigner();
+      const identityId = await resolveCurrentIdentityId();
+      const txOpts = state.userSignerKind.includes("EIP-1193") ? {} : TX_OPTS;
+      const tx = await state.contracts.sessionManager.connect(signer).logoutAllSessions(identityId, txOpts);
+      const rc = await tx.wait();
+      const epoch = await state.contracts.sessionManager.getSessionEpoch(identityId);
+      const out = { status: "GLOBAL_LOGOUT_O1_OK", identityId, newEpoch: Number(epoch), txHash: rc.hash };
+      el("auth-output").textContent = JSON.stringify(out, null, 2);
+      addLog("모든 기기 O(1) 일괄 로그아웃 완료", out, "warn");
+    } catch (err) {
+      el("auth-output").textContent = "전체 로그아웃 실패: " + (err.shortMessage || err.message);
+    }
+  });
+
   // ── Tab 6: Governance & GC ──────────────────────────────────────────────────
   el("btn-gov-refresh").addEventListener("click", refreshGovernance);
   el("btn-gov-prune").addEventListener("click", async () => {
     try {
       const pruner = ethers.Wallet.createRandom().connect(state.provider);
-      const results = { prunedAuthCodesTx: null, prunedTokensTx: null };
+      const results = { prunedAuthCodesTx: null, prunedTokensTx: null, prunedSessionsTx: null };
       if (state.prunableAuthCodes.length > 0) {
         const tx1 = await state.contracts.authServer.connect(pruner).pruneExpiredAuthCodes(state.prunableAuthCodes.slice(0, 50), TX_OPTS);
         results.prunedAuthCodesTx = (await tx1.wait()).hash;
@@ -797,6 +1247,11 @@
         const tx2 = await state.contracts.tokenManager.connect(pruner).pruneExpiredTokens(state.prunableTokens.slice(0, 50), TX_OPTS);
         results.prunedTokensTx = (await tx2.wait()).hash;
         state.prunableTokens = [];
+      }
+      if (state.contracts.sessionManager && state.prunableSessions.length > 0) {
+        const tx3 = await state.contracts.sessionManager.connect(pruner).pruneExpiredSessions(state.prunableSessions.slice(0, 50), TX_OPTS);
+        results.prunedSessionsTx = (await tx3.wait()).hash;
+        state.prunableSessions = [];
       }
       addLog("온체인 스토리지 GC 실행 완료", results, "ok");
     } catch (err) { addLog("스토리지 GC 오류", err.shortMessage || err.message, "danger"); }

@@ -1,0 +1,33 @@
+[package]
+name = "blockchain-oauth-rust-services"
+version = "1.0.0"
+edition = "2021"
+description = "High-performance Rust stateless HTTP OIDC/OAuth 2.0 Verification Gateway & Real-Time Security Monitor for Hyperledger Besu QBFT"
+
+[[bin]]
+name = "rust-oauth-adapter"
+path = "src/bin/adapter.rs"
+
+[[bin]]
+name = "rust-security-monitor"
+path = "src/bin/monitor.rs"
+
+[dependencies]
+alloy-primitives = "1"
+alloy-sol-types = "1"
+axum = "0.8"
+base64 = "0.22"
+dashmap = "6"
+hex = "0.4"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "http2"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_urlencoded = "0.7"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "time"] }
+tower-http = { version = "0.6", features = ["limit", "timeout"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

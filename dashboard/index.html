@@ -4,15 +4,15 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="color-scheme" content="light dark">
-  <title>Production On-Chain OAuth 2.0 Console — Hyperledger Besu QBFT</title>
+  <title>Production On-Chain OIDC Login &amp; OAuth 2.0 Console — Hyperledger Besu QBFT</title>
   <link rel="stylesheet" href="./styles.css">
 </head>
 <body>
   <header class="topbar">
     <div class="container topbar-inner">
       <div class="brand-block">
-        <h1>Production On-Chain OAuth 2.0 Console (v2.0 · Strict CSP)</h1>
-        <p>Hyperledger Besu QBFT · HTTPS/TLS · Web Crypto AES-256-GCM · UUPS + Multisig + Timelock</p>
+        <h1>On-Chain OIDC Login &amp; OAuth 2.0 Console (v2.2 · Strict CSP)</h1>
+        <p>Hyperledger Besu QBFT · SIWE + WebAuthn Passkey (P-256) · Social Recovery · OAuth 2.0 · AES-256-GCM</p>
       </div>
       <form id="rpc-connect-form" class="rpc-form" aria-labelledby="rpc-url-label">
         <div class="field">
@@ -73,8 +73,9 @@
       </div>
     </section>
 
-    <nav class="tabs" role="tablist" aria-label="OAuth 2.0 기능 선택">
-      <button type="button" role="tab" id="tab-btn-g1" aria-selected="true" aria-controls="panel-g1">1. Auth Code + PKCE</button>
+    <nav class="tabs" role="tablist" aria-label="온체인 로그인 및 OAuth 2.0 기능 선택">
+      <button type="button" role="tab" id="tab-btn-auth" aria-selected="true" aria-controls="panel-auth">0. 블록체인 로그인 / Passkey / SSO</button>
+      <button type="button" role="tab" id="tab-btn-g1" aria-selected="false" aria-controls="panel-g1">1. Auth Code + PKCE</button>
       <button type="button" role="tab" id="tab-btn-g2" aria-selected="false" aria-controls="panel-g2">2. Client Credentials (M2M)</button>
       <button type="button" role="tab" id="tab-btn-g3" aria-selected="false" aria-controls="panel-g3">3. Refresh &amp; 탈취 탐지</button>
       <button type="button" role="tab" id="tab-btn-g4" aria-selected="false" aria-controls="panel-g4">4. Privacy Device Flow</button>
@@ -84,7 +85,39 @@
 
     <div class="workspace-grid">
       <div>
-        <section id="panel-g1" class="panel" role="tabpanel" aria-labelledby="tab-btn-g1">
+        <section id="panel-auth" class="panel" role="tabpanel" aria-labelledby="tab-btn-auth">
+          <h2>100% On-Chain Login: DID + WebAuthn Passkey (P-256) + MFA (AAL3) + OIDC SSO</h2>
+          <p class="panel-desc">중앙 비밀번호 DB 없이 온체인 DID·브라우저 Web Crypto P-256 Passkey·EIP-712 도메인 바인딩 로그인·다중 기기 세션·O(1) 전체 로그아웃·OIDC Claims를 직접 실행합니다.</p>
+          <form id="form-auth-register" aria-labelledby="tab-btn-auth">
+            <div class="field">
+              <label for="auth-handle">온체인 핸들 (a-z, 0-9, ., -, _ · 3~32자)</label>
+              <input type="text" id="auth-handle" name="handle" class="mono" value="besu_user" autocorrect="off" autocapitalize="none" spellcheck="false" required>
+            </div>
+            <div class="field">
+              <label for="auth-domain">로그인 대상 앱 도메인 (도메인 바인딩 · 피싱/크로스도메인 세션 격리)</label>
+              <input type="text" id="auth-domain" name="domain" class="mono" value="app.besu-sso.local" autocorrect="off" autocapitalize="none" spellcheck="false" required>
+            </div>
+            <div class="btn-row">
+              <button type="submit" class="primary">Step 1: DID 신원 + P-256 Passkey 등록</button>
+              <button type="button" id="btn-auth-inspect">내 신원/Passkey 조회</button>
+              <button type="button" id="btn-auth-add-passkey">새 P-256 Passkey 추가</button>
+              <button type="button" id="btn-auth-toggle-mfa">MFA (AAL3) 토글</button>
+            </div>
+          </form>
+          <div class="btn-row">
+            <button type="button" id="btn-auth-login-siwe" class="ok">로그인 A: Wallet EIP-712 (SIWE)</button>
+            <button type="button" id="btn-auth-login-passkey" class="ok">로그인 B: WebAuthn Passkey (P-256)</button>
+            <button type="button" id="btn-auth-login-mfa" class="primary">로그인 C: Dual-Factor MFA (AAL3)</button>
+          </div>
+          <div class="btn-row">
+            <button type="button" id="btn-auth-verify-oidc">Zero-Gas 세션 검증 &amp; OIDC Claims</button>
+            <button type="button" id="btn-auth-logout-one" class="danger">현재 기기 로그아웃</button>
+            <button type="button" id="btn-auth-logout-all" class="danger">모든 기기 일괄 로그아웃 O(1)</button>
+          </div>
+          <div id="auth-output" class="kv-box">상단에서 지갑을 연결하거나 임시 0-ETH 세션 지갑을 생성한 뒤 Step 1을 실행하세요.</div>
+        </section>
+
+        <section id="panel-g1" class="panel" role="tabpanel" aria-labelledby="tab-btn-g1" hidden>
           <h2>Grant 1: Authorization Code + Mandatory PKCE (S256)</h2>
           <p class="panel-desc">연결된 지갑으로 Public Client 인가를 승인하고, Ephemeral DPoP 키(cnfKey)로 EVM SHA-256 PKCE 교환을 수행합니다.</p>
           <form id="form-g1" aria-labelledby="tab-btn-g1">

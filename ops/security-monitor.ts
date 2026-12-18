@@ -51,6 +51,9 @@ const metrics = {
   governanceEventsTotal: 0,
   prunedRecordsTotal: 0,
   alertsEmittedTotal: 0,
+  authLoginsTotal: 0,
+  authRecoveriesTotal: 0,
+  authFrozenAlertsTotal: 0,
   lastBlockAdvancedAtMs: Date.now(),
 };
 
@@ -121,6 +124,15 @@ function renderPrometheusMetrics(): string {
     "# HELP oauth_security_alerts_total Total security alerts emitted",
     "# TYPE oauth_security_alerts_total counter",
     `oauth_security_alerts_total ${metrics.alertsEmittedTotal}`,
+    "# HELP oauth_auth_logins_total Total on-chain blockchain login sessions created",
+    "# TYPE oauth_auth_logins_total counter",
+    `oauth_auth_logins_total ${metrics.authLoginsTotal}`,
+    "# HELP oauth_auth_recoveries_total Total social recovery events observed",
+    "# TYPE oauth_auth_recoveries_total counter",
+    `oauth_auth_recoveries_total ${metrics.authRecoveriesTotal}`,
+    "# HELP oauth_auth_frozen_alerts_total Total account freeze alerts observed",
+    "# TYPE oauth_auth_frozen_alerts_total counter",
+    `oauth_auth_frozen_alerts_total ${metrics.authFrozenAlertsTotal}`,
     "",
   ].join("\n");
 }
@@ -133,6 +145,8 @@ async function main() {
     { name: "OAuthClientRegistry", address: sdk.manifest.contracts.OAuthClientRegistry, iface: sdk.clientRegistry.interface },
     { name: "OAuthMultisig", address: sdk.manifest.governance.OAuthMultisig, iface: sdk.multisig.interface },
     { name: "OAuthTimelock", address: sdk.manifest.governance.OAuthTimelock, iface: sdk.timelock.interface },
+    { name: "OnChainIdentityRegistry", address: sdk.manifest.contracts.OnChainIdentityRegistry, iface: sdk.identityRegistry.interface },
+    { name: "OnChainSessionManager", address: sdk.manifest.contracts.OnChainSessionManager, iface: sdk.sessionManager.interface },
   ];
   const byAddress = new Map(watchedContracts.map((c) => [c.address.toLowerCase(), c]));
   const addresses = watchedContracts.map((c) => c.address);
@@ -167,7 +181,14 @@ async function main() {
     const toBlock = health.blockNumber;
     if (fromBlock > toBlock) return;
 
-    const logs = await sdk.provider.getLogs({ address: addresses, fromBlock, toBlock });
+    // Chunk eth_getLogs into <= 2000-block windows to respect Besu's 5000-block RPC range cap at any chain height
+    const MAX_LOG_RANGE = 2000;
+    const logs: ethers.Log[] = [];
+    for (let start = fromBlock; start <= toBlock; start += MAX_LOG_RANGE) {
+      const end = Math.min(start + MAX_LOG_RANGE - 1, toBlock);
+      const batch = await sdk.provider.getLogs({ address: addresses, fromBlock: start, toBlock: end });
+      logs.push(...batch);
+    }
     for (const log of logs) {
       const target = byAddress.get(log.address.toLowerCase());
       if (!target) continue;
@@ -247,9 +268,66 @@ async function main() {
       } else if (
         name === "TokensPruned" ||
         name === "ExpiredAuthCodesPruned" ||
-        name === "ExpiredDeviceCodesPruned"
+        name === "ExpiredDeviceCodesPruned" ||
+        name === "SessionsPruned"
       ) {
         metrics.prunedRecordsTotal += Number(parsed.args.count ?? 0);
+      } else if (name === "SessionCreated") {
+        metrics.authLoginsTotal += 1;
+      } else if (name === "AccountFrozen") {
+        metrics.authFrozenAlertsTotal += 1;
+        await emitAlert({
+          timestamp: new Date().toISOString(),
+          severity: parsed.args.frozen ? "CRITICAL" : "HIGH",
+          event: parsed.args.frozen ? "IdentityAccountFrozen" : "IdentityAccountUnfrozen",
+          blockNumber: log.blockNumber,
+          txHash: log.transactionHash,
+          details: { identityId: parsed.args.identityId, triggeredBy: parsed.args.triggeredBy },
+        });
+      } else if (name === "RecoveryInitiated" || name === "RecoveryExecuted") {
+        metrics.authRecoveriesTotal += 1;
+        await emitAlert({
+          timestamp: new Date().toISOString(),
+          severity: "CRITICAL",
+          event: `Identity.${name}`,
+          blockNumber: log.blockNumber,
+          txHash: log.transactionHash,
+          details: {
+            recoveryId: parsed.args.recoveryId,
+            identityId: parsed.args.identityId,
+          },
+        });
+      } else if (name === "RecoveryConfigured" || name === "OwnerKeyRotated") {
+        metrics.authRecoveriesTotal += 1;
+        await emitAlert({
+          timestamp: new Date().toISOString(),
+          severity: "CRITICAL",
+          event: `Identity.${name}`,
+          blockNumber: log.blockNumber,
+          txHash: log.transactionHash,
+          details: { identityId: parsed.args.identityId },
+        });
+      } else if (name === "PasskeyAdded" || name === "PasskeyRevoked" || name === "AccountDeactivated") {
+        await emitAlert({
+          timestamp: new Date().toISOString(),
+          severity: "HIGH",
+          event: `Identity.${name}`,
+          blockNumber: log.blockNumber,
+          txHash: log.transactionHash,
+          details: { identityId: parsed.args.identityId },
+        });
+      } else if (name === "GlobalLogoutExecuted") {
+        await emitAlert({
+          timestamp: new Date().toISOString(),
+          severity: "MEDIUM",
+          event: "GlobalLogoutExecuted",
+          blockNumber: log.blockNumber,
+          txHash: log.transactionHash,
+          details: {
+            identityId: parsed.args.identityId,
+            newEpoch: parsed.args.newEpoch?.toString(),
+          },
+        });
       }
     }
 
