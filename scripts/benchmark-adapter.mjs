@@ -92,6 +92,7 @@ async function benchmarkEngine(label, cmd, args, env, port) {
   const baseUrl = `http://127.0.0.1:${port}`;
   const child = spawn(cmd, args, {
     cwd: rootDir,
+    detached: true,
     env: { ...process.env, ADAPTER_HOST: "127.0.0.1", ADAPTER_PORT: String(port), ...env },
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -155,9 +156,18 @@ async function benchmarkEngine(label, cmd, args, env, port) {
   } catch (err) {
     throw new Error(`${label} failed: ${err.message}\n${stderr}`);
   } finally {
-    child.kill("SIGTERM");
+    // Kill entire process group (-pid) so npx -> tsx -> node grandchildren never linger as orphans on Linux
+    if (child.pid) {
+      try { process.kill(-child.pid, "SIGTERM"); } catch {}
+    } else {
+      child.kill("SIGTERM");
+    }
     await sleep(300);
-    if (!child.killed) child.kill("SIGKILL");
+    if (child.pid) {
+      try { process.kill(-child.pid, "SIGKILL"); } catch {}
+    }
+    child.stdout?.destroy();
+    child.stderr?.destroy();
   }
 }
 
@@ -205,6 +215,7 @@ async function main() {
   console.log(`\nSpeedup vs Node.js (/oauth/introspect):`);
   console.log(`  - Rust (direct Besu RPC, no cache)   : ${speedupUncached}x RPS`);
   console.log(`  - Rust (zero-stale block-synced)     : ${speedupCached}x RPS\n`);
+  process.exit(0);
 }
 
 main().catch((err) => {
