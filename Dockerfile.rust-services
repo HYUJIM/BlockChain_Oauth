@@ -1,0 +1,43 @@
+# Multi-stage build for High-Performance Rust OIDC/OAuth Edge Services
+# Bundles 3 ultra-lightweight binaries in a hardened non-root runtime image:
+#   - /usr/local/bin/rust-oauth-adapter    (default entrypoint, stateless HTTP OIDC/OAuth gateway)
+#   - /usr/local/bin/rust-security-monitor (24/7 chunked eth_getLogs monitor + Prometheus + webhooks)
+#   - /usr/local/bin/rust-storage-gc       (0-ETH permissionless on-chain storage garbage collector)
+
+FROM rust:1-bookworm AS builder
+
+WORKDIR /build/rust-services
+
+COPY rust-services/Cargo.toml rust-services/Cargo.lock ./
+COPY rust-services/src ./src
+
+RUN cargo build --release --locked \
+ && strip target/release/rust-oauth-adapter \
+          target/release/rust-security-monitor \
+          target/release/rust-storage-gc
+
+FROM debian:bookworm-slim
+
+LABEL org.opencontainers.image.source="https://github.com/HYUJIM/BlockChain_Oauth" \
+      org.opencontainers.image.description="High-Performance Rust Stateless OIDC/OAuth Gateway, Security Monitor & 0-ETH Storage GC for Hyperledger Besu QBFT" \
+      org.opencontainers.image.licenses="MIT"
+
+RUN apt-get update -qq \
+ && apt-get install -y --no-install-recommends ca-certificates \
+ && rm -rf /var/lib/apt/lists/* \
+ && useradd --uid 10001 --no-create-home --shell /usr/sbin/nologin oauth
+
+COPY --from=builder /build/rust-services/target/release/rust-oauth-adapter /usr/local/bin/rust-oauth-adapter
+COPY --from=builder /build/rust-services/target/release/rust-security-monitor /usr/local/bin/rust-security-monitor
+COPY --from=builder /build/rust-services/target/release/rust-storage-gc /usr/local/bin/rust-storage-gc
+
+WORKDIR /app
+USER 10001:10001
+
+ENV ADAPTER_HOST=0.0.0.0 \
+    ADAPTER_PORT=8081 \
+    CACHE_MODE=block
+
+EXPOSE 8081 9101
+
+ENTRYPOINT ["/usr/local/bin/rust-oauth-adapter"]

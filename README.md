@@ -52,6 +52,7 @@ cp .env.example .env
 | `npm run rust:adapter` | Rust (`axum` + `alloy`) WS `newHeads` 블록-동기 캐시 & 멀티-RPC 페일오버 OIDC/OAuth 게이트웨이 기동 (`:8081`) |
 | `npm run rust:monitor` | Rust 초경량 24/7 보안 이벤트 모니터, 웹훅 알림(`ALERT_WEBHOOK_URL`) & Prometheus `/metrics` (`:9101`) |
 | `npm run rust:gc` | 순수 Rust 무허가 0-ETH 스토리지 GC 워커 (`--once` 크론잡 지원) |
+| `npm run sdk:build` | 배포용 `@hyujim/blockchain-oauth-sdk` TypeScript SDK 및 12종 ABI 빌드 (테스트 키 0건) |
 | `npm run bench:adapter` | Node.js vs Rust(무캐시 / 블록-동기 캐시) 라이브 Besu QBFT HTTP 검증 벤치마크 |
 | `npm run demo:cli -- --all` | 4대 Grant + 암호화 Vault + 스토리지 GC 전체 CLI 시연 |
 | `npm run test:e2e` | 라이브 4노드 보안 감사 + HTTP 어댑터 + **Primary `validator-1` 중단 HA/BFT 장애조치** E2E |
@@ -74,6 +75,27 @@ cp .env.example .env
 
 1. **멀티 리눅스 배포판 매트릭스 (`linux-distro-matrix`)**: **Ubuntu 22.04 LTS**, **Ubuntu 24.04 LTS**, **Debian 12 (Bookworm)**, **Kali Linux (Rolling)**, **Rocky Linux 9 (RHEL 9)** 공식 컨테이너에서 셸 스크립트 구문·네이티브 OpenSSL ECDSA P-256 TLS 인증서 생성·평문/AES-256-CBC PBKDF2 암호화 제로키 백업 및 복호화·Solidity `0.8.28` 컴파일·TypeScript 타입체크·179항목 정적 보안 감사·단위/거버넌스/레드팀/75회 퍼징 전수 실행
 2. **라이브 4노드 Besu QBFT + HA/BFT E2E (`live-besu-e2e-linux`)**: Ubuntu 22.04 / 24.04 호스트에서 원클릭 부트스트랩(Osaka EIP-7951 네이티브 P-256 프리컴파일 + 최소 권한 컨테이너), 비루트 Linux 권한 호환성, 9/9 라이브 E2E(WS CSWSH 403, `Origin: null` 403, EIP-7951 가스 검증, Primary `validator-1` 중단 HA/BFT 장애조치 포함), Rocky 9/Kali 라이브 TLS 1.3·RPC 연동, CLI 데모, 실시간 보안 모니터·GC·백업, Rust 3종 바이너리(`rust-oauth-adapter`, `rust-security-monitor`, `rust-storage-gc`) 라이브 검증, `DEPLOY_MODE=prod` 제로 테스트 계정 제네시스 검증
+
+---
+
+## GitHub Packages (npm SDK & GHCR Docker 이미지)
+
+[`.github/workflows/packages.yml`](.github/workflows/packages.yml)에서 릴리즈 발행 및 수동 실행 시 아래 패키지를 자동 빌드·게시합니다.
+
+- **npm SDK (`@hyujim/blockchain-oauth-sdk`)** — GitHub Packages npm Registry
+  ```bash
+  # .npmrc: @hyujim:registry=https://npm.pkg.github.com
+  npm install @hyujim/blockchain-oauth-sdk ethers
+  ```
+- **Rust 엣지 서비스 이미지 (`linux/amd64`, `linux/arm64` 멀티아키텍처, non-root)**
+  ```bash
+  docker pull ghcr.io/hyujim/blockchain-oauth-rust-services:latest
+  # 기본 엔트리포인트: rust-oauth-adapter (또는 --entrypoint /usr/local/bin/rust-security-monitor | rust-storage-gc)
+  ```
+- **UUPS 스마트 컨트랙트 배포 이미지 (`linux/amd64`, `linux/arm64` 멀티아키텍처, non-root)**
+  ```bash
+  docker pull ghcr.io/hyujim/blockchain-oauth-deployer:latest
+  ```
 
 ---
 

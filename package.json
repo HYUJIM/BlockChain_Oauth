@@ -13,6 +13,7 @@
     "network:reset": "docker compose down -v && rm -rf network deployments/besu-qbft.json dashboard/deployment.js",
     "network:logs": "docker compose logs -f validator-1 rpc-gateway",
     "compile": "CI=true hardhat compile",
+    "sdk:build": "node ./scripts/build-sdk-package.mjs",
     "deploy:besu": "CI=true hardhat run deploy/deploy-oauth.ts --network besu",
     "adapter:start": "tsx adapter/server.ts",
     "rust:build": "cargo build --release --manifest-path rust-services/Cargo.toml",

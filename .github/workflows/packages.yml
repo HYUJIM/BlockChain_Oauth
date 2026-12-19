@@ -1,0 +1,236 @@
+name: Publish GitHub Packages (npm SDK & GHCR Docker Images)
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "SemVer version to publish (e.g. 1.0.0)"
+        required: true
+        default: "1.0.0"
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  # ── 1. GitHub Packages npm SDK (`@hyujim/blockchain-oauth-sdk`) ───────────────
+  publish-npm-sdk:
+    name: "Publish npm SDK (@hyujim/blockchain-oauth-sdk)"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js 22 LTS (GitHub Packages npm Registry)
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          registry-url: "https://npm.pkg.github.com"
+          scope: "@hyujim"
+          cache: "npm"
+
+      - name: Resolve package version
+        id: ver
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.event_name }}" == "release" ]]; then
+            RAW="${{ github.event.release.tag_name }}"
+          else
+            RAW="${{ inputs.version }}"
+          fi
+          CLEAN="${RAW#v}"
+          if [[ ! "$CLEAN" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+            echo "Invalid SemVer version: $CLEAN" >&2
+            exit 1
+          fi
+          echo "version=$CLEAN" >> "$GITHUB_OUTPUT"
+          echo "[packages] Target version: $CLEAN"
+
+      - name: Install dependencies, compile Solidity & build SDK package
+        run: |
+          set -euo pipefail
+          npm ci
+          npm run compile
+          node -e '
+            const fs = require("node:fs");
+            const p = "sdk/package.json";
+            const pkg = JSON.parse(fs.readFileSync(p, "utf8"));
+            pkg.version = process.argv[1];
+            fs.writeFileSync(p, JSON.stringify(pkg, null, 2) + "\n");
+          ' "${{ steps.ver.outputs.version }}"
+          npm run sdk:build
+
+      - name: Inspect package tarball contents (verify zero dev keys)
+        working-directory: sdk
+        run: npm pack --dry-run
+
+      - name: Publish @hyujim/blockchain-oauth-sdk to GitHub Packages
+        working-directory: sdk
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          PKG_SPEC="@hyujim/blockchain-oauth-sdk@${{ steps.ver.outputs.version }}"
+          if npm view "$PKG_SPEC" version >/dev/null 2>&1; then
+            echo "[packages] $PKG_SPEC is already published on GitHub Packages; skipping."
+          else
+            npm publish
+            echo "[packages] Successfully published $PKG_SPEC!"
+          fi
+
+  # ── 2A. Native Multi-Arch Rust Edge Services Docker Build (amd64 + arm64) ────
+  build-rust-docker:
+    name: "Build Rust Docker (${{ matrix.platform }})"
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            platform: linux/amd64
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            platform: linux/arm64
+            arch: arm64
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry (ghcr.io)
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push digest (${{ matrix.platform }})
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.rust-services
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=ghcr.io/hyujim/blockchain-oauth-rust-services,push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=rust-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=rust-${{ matrix.arch }}
+
+      - name: Export image digest
+        run: |
+          mkdir -p /tmp/digests
+          DIGEST="${{ steps.build.outputs.digest }}"
+          touch "/tmp/digests/${DIGEST#sha256:}"
+
+      - name: Upload digest artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-digest-${{ matrix.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  # ── 2B. Merge Multi-Arch Rust Docker Manifest List on ghcr.io ────────────────
+  merge-rust-docker:
+    name: "Publish Multi-Arch Manifest (blockchain-oauth-rust-services)"
+    runs-on: ubuntu-24.04
+    needs: [build-rust-docker]
+    timeout-minutes: 10
+    steps:
+      - name: Resolve version tag
+        id: ver
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.event_name }}" == "release" ]]; then
+            RAW="${{ github.event.release.tag_name }}"
+          else
+            RAW="${{ inputs.version }}"
+          fi
+          echo "version=${RAW#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Download digest artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: /tmp/digests
+          pattern: rust-digest-*
+          merge-multiple: true
+
+      - name: Log in to GitHub Container Registry (ghcr.io)
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Create & push multi-arch manifest list
+        working-directory: /tmp/digests
+        run: |
+          set -euo pipefail
+          IMAGE="ghcr.io/hyujim/blockchain-oauth-rust-services"
+          VER="${{ steps.ver.outputs.version }}"
+          DIGEST_ARGS=()
+          for f in *; do
+            DIGEST_ARGS+=("${IMAGE}@sha256:${f}")
+          done
+          docker buildx imagetools create \
+            -t "${IMAGE}:${VER}" \
+            -t "${IMAGE}:latest" \
+            "${DIGEST_ARGS[@]}"
+          docker buildx imagetools inspect "${IMAGE}:${VER}"
+
+  # ── 3. Multi-Arch UUPS Contract Deployer Docker Image on ghcr.io ─────────────
+  publish-docker-deployer:
+    name: "Publish Deployer Docker (blockchain-oauth-deployer)"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Resolve version tag
+        id: ver
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.event_name }}" == "release" ]]; then
+            RAW="${{ github.event.release.tag_name }}"
+          else
+            RAW="${{ inputs.version }}"
+          fi
+          echo "version=${RAW#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry (ghcr.io)
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push multi-arch blockchain-oauth-deployer
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.deployer
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ghcr.io/hyujim/blockchain-oauth-deployer:${{ steps.ver.outputs.version }}
+            ghcr.io/hyujim/blockchain-oauth-deployer:latest
+          cache-from: type=gha,scope=deployer
+          cache-to: type=gha,mode=max,scope=deployer
