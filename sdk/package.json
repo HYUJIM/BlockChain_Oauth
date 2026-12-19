@@ -1,0 +1,47 @@
+{
+  "name": "@hyujim/blockchain-oauth-sdk",
+  "version": "1.0.0",
+  "description": "TypeScript SDK & Contract ABIs for 100% On-Chain OIDC Login, WebAuthn Passkey (P-256), Social Recovery & OAuth 2.0 on Hyperledger Besu QBFT",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "require": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./abis/*": "./abis/*"
+  },
+  "files": [
+    "dist",
+    "abis",
+    "README.md"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/HYUJIM/BlockChain_Oauth.git",
+    "directory": "sdk"
+  },
+  "publishConfig": {
+    "registry": "https://npm.pkg.github.com"
+  },
+  "keywords": [
+    "blockchain",
+    "oauth2",
+    "oidc",
+    "passkey",
+    "webauthn",
+    "eip-712",
+    "besu",
+    "qbft",
+    "did",
+    "ethereum"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "peerDependencies": {
+    "ethers": "^6.13.0"
+  }
+}
