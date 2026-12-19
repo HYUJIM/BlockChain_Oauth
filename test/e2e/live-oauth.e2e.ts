@@ -507,12 +507,25 @@ async function run() {
       );
     } finally {
       execSync("docker start besu-validator-1", { stdio: "ignore" });
-      for (let i = 0; i < 15; i++) {
-        const h = await sdk.getNetworkHealth();
-        if (h.peerCount >= 3) break;
+      // Wait for besu-validator-1 itself to finish booting, catch up missed blocks (eth_syncing === false),
+      // and re-enable its txpool before returning so subsequent RPC calls never hit -32002 while syncing.
+      for (let i = 0; i < 30; i++) {
+        try {
+          const syncResp = execSync(
+            `docker exec besu-validator-1 bash -c 'exec 3<>/dev/tcp/127.0.0.1/8545 && BODY="{\\"jsonrpc\\":\\"2.0\\",\\"method\\":\\"eth_syncing\\",\\"params\\":[],\\"id\\":1}" && printf "POST / HTTP/1.1\\r\\nHost: localhost\\r\\nContent-Type: application/json\\r\\nContent-Length: %d\\r\\nConnection: close\\r\\n\\r\\n%s" "\${#BODY}" "\$BODY" >&3 && cat <&3'`,
+            { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }
+          );
+          if (syncResp.includes('"result":false')) {
+            const h = await sdk.getNetworkHealth();
+            if (h.peerCount >= 3) break;
+          }
+        } catch {
+          // validator-1 still starting RPC listener
+        }
         await sleep(1000);
       }
-      console.log("  -> besu-validator-1 restarted and rejoined QBFT mesh.");
+      await sleep(2500);
+      console.log("  -> besu-validator-1 restarted, synced, and rejoined QBFT mesh.");
     }
   }
 
