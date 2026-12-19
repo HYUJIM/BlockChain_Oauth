@@ -76,12 +76,28 @@ echo "[network-init] Generating 4-node Hyperledger Besu QBFT network (mode=${DEP
 safe_rm_dir "$NETWORK_DIR"
 mkdir -p "$NETWORK_DIR"
 
-# Prepare effective QBFT config (in prod mode, strip all well-known dev test accounts!)
+# Prepare effective QBFT config (prod genesis cleanup + optional OPT-PERF-4 block period tuning)
 EFFECTIVE_CONFIG="$NETWORK_DIR/.qbftConfig.effective.json"
 node -e '
 const fs = require("node:fs");
 const mode = process.argv[1];
 const tmpl = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+if (process.env.QBFT_BLOCK_PERIOD_SECONDS) {
+  const bp = Number.parseInt(process.env.QBFT_BLOCK_PERIOD_SECONDS, 10);
+  if (!Number.isInteger(bp) || bp < 1 || bp > 15) {
+    throw new Error("QBFT_BLOCK_PERIOD_SECONDS must be an integer between 1 and 15");
+  }
+  tmpl.genesis.config.qbft.blockperiodseconds = bp;
+  tmpl.genesis.config.qbft.requesttimeoutseconds = Math.max(2, bp * 2);
+}
+if (process.env.QBFT_REQUEST_TIMEOUT_SECONDS) {
+  const rt = Number.parseInt(process.env.QBFT_REQUEST_TIMEOUT_SECONDS, 10);
+  const bp = tmpl.genesis.config.qbft.blockperiodseconds;
+  if (!Number.isInteger(rt) || rt < bp || rt > 60) {
+    throw new Error("QBFT_REQUEST_TIMEOUT_SECONDS must be an integer between blockperiodseconds and 60");
+  }
+  tmpl.genesis.config.qbft.requesttimeoutseconds = rt;
+}
 if (mode === "prod") {
   const rawAddrs = (process.env.GENESIS_ALLOC_ADDRESSES || "")
     .split(",")

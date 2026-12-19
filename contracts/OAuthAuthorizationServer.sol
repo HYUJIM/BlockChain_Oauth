@@ -13,6 +13,7 @@ import {IOAuthAuthorizationServer} from "./interfaces/IOAuthAuthorizationServer.
 import {IOAuthScopeRegistry} from "./interfaces/IOAuthScopeRegistry.sol";
 import {IOAuthClientRegistry} from "./interfaces/IOAuthClientRegistry.sol";
 import {IOAuthTokenManager} from "./interfaces/IOAuthTokenManager.sol";
+import {IOnChainIdentityRegistry} from "./interfaces/IOnChainIdentityRegistry.sol";
 import {OAuthConstants} from "./interfaces/IOAuthTypes.sol";
 import {OAuthErrors} from "./libraries/OAuthErrors.sol";
 
@@ -96,7 +97,12 @@ contract OAuthAuthorizationServer is
     // Anti-front-running 1-block Commit-Reveal registry: commitment -> commitBlockNumber
     mapping(bytes32 commitment => uint256 commitBlock) private _deviceDecisionCommits;
 
-    uint256[39] private __gap;
+    // CONTRACT-SEC-1: Optional live OnChainIdentityRegistry binding to reject frozen/deactivated subjects at consent time
+    IOnChainIdentityRegistry public identityRegistry;
+
+    uint256[38] private __gap;
+
+    event IdentityRegistryUpdated(address indexed identityRegistry);
 
     /// @custom:oz-upgrades-unsafe-allow constructor
     constructor() {
@@ -181,6 +187,11 @@ contract OAuthAuthorizationServer is
 
     function unpause() external onlyRole(SERVER_ADMIN_ROLE) {
         _unpause();
+    }
+
+    function setIdentityRegistry(address identityRegistry_) external onlyRole(SERVER_ADMIN_ROLE) {
+        identityRegistry = IOnChainIdentityRegistry(identityRegistry_);
+        emit IdentityRegistryUpdated(identityRegistry_);
     }
 
     // ──────────────────────────────────────────────────────────────────────────
@@ -516,6 +527,13 @@ contract OAuthAuthorizationServer is
         delete _userCodeToDeviceCode[userCodeHash];
 
         if (approve) {
+            // CONTRACT-SEC-1 FIX: Block frozen/deactivated identities from approving device grants
+            if (
+                address(identityRegistry) != address(0) &&
+                !identityRegistry.isOwnerUsableForIssuedAt(msg.sender, uint64(block.timestamp))
+            ) {
+                revert OAuthErrors.UnauthorizedCaller(msg.sender);
+            }
             rec.status = DeviceAuthStatus.APPROVED;
             emit DeviceCodeApproved(rec.deviceCode, rec.clientId, msg.sender);
         } else {
@@ -729,6 +747,13 @@ contract OAuthAuthorizationServer is
         bytes32[] calldata scopeIds,
         bytes32 stateHash
     ) internal returns (bytes32 authCodeId) {
+        // CONTRACT-SEC-1 FIX: Fail fast at authorization consent if subject's identity is frozen/deactivated
+        if (
+            address(identityRegistry) != address(0) &&
+            !identityRegistry.isOwnerUsableForIssuedAt(subject, uint64(block.timestamp))
+        ) {
+            revert OAuthErrors.UnauthorizedCaller(subject);
+        }
         ClientInfo memory client = clientRegistry.getClient(clientId);
         if (!client.active) revert OAuthErrors.InvalidClient(clientId);
         if ((client.allowedGrants & OAuthConstants.GRANT_AUTHORIZATION_CODE) == 0) {

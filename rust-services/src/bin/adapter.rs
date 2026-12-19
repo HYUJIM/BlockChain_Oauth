@@ -11,9 +11,10 @@ use axum::{
 use base64::Engine as _;
 use blockchain_oauth_rust_services::{
     format_did, keccak256_str, load_manifest, parse_address, parse_b256, parse_bytes4,
-    parse_hex_bytes, parse_u256_value, parse_u64_value, DeploymentManifest,
-    IOAuthAuthorizationServerView, IOAuthTokenManagerView, IOnChainSessionManagerView, OidcClaims,
-    PopAssertion, RpcClient, SessionPopAssertion,
+    parse_hex_bytes, parse_u256_value, parse_u64_value, resolve_rpc_urls,
+    spawn_ws_new_heads_watcher, DeploymentManifest, IOAuthAuthorizationServerView,
+    IOAuthTokenManagerView, IOnChainSessionManagerView, OidcClaims, PopAssertion, RpcClient,
+    SessionPopAssertion,
 };
 use dashmap::DashMap;
 use serde_json::{json, Value};
@@ -32,16 +33,19 @@ struct AppState {
     token_manager: Address,
     session_manager: Address,
     scope_names_by_hash: HashMap<String, String>,
-    scope_openid: B256,
     base_url: String,
     allow_unsigned_internal: bool,
     cache_enabled: bool,
-    current_block: AtomicU64,
-    // Zero-stale block-tagged response cache: cleared automatically whenever QBFT advances a block
-    block_cache: DashMap<String, Arc<String>>,
+    ws_enabled: bool,
+    current_block: Arc<AtomicU64>,
+    // Zero-stale block-tagged response cache for deterministic public reads ONLY
+    // (RUST-SEC-1: NEVER caches PoP endpoints to eliminate cache-eviction DoS & stale nonce windows!)
+    block_cache: Arc<DashMap<String, Arc<String>>>,
+    ws_heads_total: Arc<AtomicU64>,
     requests_total: AtomicU64,
     cache_hits_total: AtomicU64,
     cache_misses_total: AtomicU64,
+    pop_direct_total: AtomicU64,
 }
 
 impl AppState {
@@ -117,6 +121,9 @@ async fn handle_health(State(state): State<Arc<AppState>>) -> Response {
                     "engine": "rust-axum-alloy",
                     "stateless": true,
                     "cacheMode": if state.cache_enabled { "block-synced" } else { "off" },
+                    "wsSync": state.ws_enabled,
+                    "wsHeadsReceived": state.ws_heads_total.load(Ordering::Relaxed),
+                    "rpcEndpoints": state.rpc.endpoint_count(),
                     "chainId": chain_id,
                     "blockNumber": block_number,
                     "peerCount": peer_count,
@@ -271,6 +278,7 @@ async fn handle_introspect(
     }
 }
 
+/// RUST-SEC-1: PoP assertions carry per-request nonces/deadlines and MUST NEVER enter `block_cache`.
 async fn handle_verify_pop(State(state): State<Arc<AppState>>, body: AxumBytes) -> Response {
     state.requests_total.fetch_add(1, Ordering::Relaxed);
     let payload: Value = match serde_json::from_slice(&body) {
@@ -305,30 +313,27 @@ async fn handle_verify_pop(State(state): State<Arc<AppState>>, body: AxumBytes) 
         signature: sig,
     }
     .abi_encode();
-    let cache_key = format!("vpop:{}", keccak256_str(&hex::encode(&calldata)));
 
-    let res = state
-        .cached_json(&cache_key, || async {
-            let raw = state.rpc.eth_call(state.token_manager, &calldata).await?;
-            let decoded = IOAuthTokenManagerView::verifyPopViewCall::abi_decode_returns(&raw)
-                .map_err(|e| format!("ABI decode verifyPopView: {e}"))?;
-            Ok((
+    state.pop_direct_total.fetch_add(1, Ordering::Relaxed);
+    match state.rpc.eth_call(state.token_manager, &calldata).await {
+        Ok(raw) => match IOAuthTokenManagerView::verifyPopViewCall::abi_decode_returns(&raw) {
+            Ok(decoded) => json_val(
                 StatusCode::OK,
                 json!({
                     "active": decoded.active,
                     "sub": format!("{:?}", decoded.subject),
                     "client_id": format!("{:?}", decoded.clientId)
                 }),
-            ))
-        })
-        .await;
-
-    match res {
-        Ok((status, body)) => json_response(status, body),
+            ),
+            Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "server_error", format!("ABI decode verifyPopView: {e}")),
+        },
         Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e),
     }
 }
 
+/// AUTH-SEC-6 + RUST-SEC-1 + OPT-PERF-2:
+/// Mandatory cryptographic PoP (uncached direct micro-batched call) using single-RPC atomic
+/// `verifyOAuthPopAndGetOidcClaims` / `verifySessionPopAndGetOidcClaims` (50% fewer RPCs, zero TOCTOU).
 async fn handle_userinfo(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -336,7 +341,6 @@ async fn handle_userinfo(
 ) -> Response {
     state.requests_total.fetch_add(1, Ordering::Relaxed);
 
-    // AUTH-SEC-6: Parse PoP from JSON body or X-Pop-Assertion / X-Pop-Signature headers
     let body_obj: Value = if !body.is_empty() {
         match serde_json::from_slice(&body) {
             Ok(v) => v,
@@ -382,38 +386,29 @@ async fn handle_userinfo(
                 Ok(p) => p,
                 Err(e) => return err_json(StatusCode::BAD_REQUEST, "invalid_request", e),
             };
-            let token_id = pop.tokenId;
-            let verify_data = IOAuthTokenManagerView::verifyPopViewCall {
+            // OPT-PERF-2 + RUST-SEC-1: Single atomic uncached eth_call (PoP + OIDC claims in one EVM execution)
+            let calldata = IOnChainSessionManagerView::verifyOAuthPopAndGetOidcClaimsCall {
                 pop,
-                requiredScopeId: state.scope_openid,
                 signature: sig,
             }
             .abi_encode();
-            let cache_key = format!("ui_at:{}", keccak256_str(&hex::encode(&verify_data)));
 
-            let res = state
-                .cached_json(&cache_key, || async {
-                    let vraw = state.rpc.eth_call(state.token_manager, &verify_data).await?;
-                    let vdec = IOAuthTokenManagerView::verifyPopViewCall::abi_decode_returns(&vraw)
-                        .map_err(|e| format!("ABI decode verifyPopView: {e}"))?;
-                    if !vdec.active {
-                        return Ok((
-                            StatusCode::UNAUTHORIZED,
-                            json!({ "error": "invalid_pop", "error_description": "OAuth DPoP signature verification failed" }),
-                        ));
+            state.pop_direct_total.fetch_add(1, Ordering::Relaxed);
+            return match state.rpc.eth_call(state.session_manager, &calldata).await {
+                Ok(raw) => match IOnChainSessionManagerView::verifyOAuthPopAndGetOidcClaimsCall::abi_decode_returns(&raw) {
+                    Ok(res) => {
+                        if !res.popValid {
+                            return err_json(
+                                StatusCode::UNAUTHORIZED,
+                                "invalid_pop",
+                                "OAuth DPoP signature verification failed",
+                            );
+                        }
+                        let (status, val) = format_oidc_claims(&state, res.claims);
+                        json_val(status, val)
                     }
-                    let cdata = IOnChainSessionManagerView::getOidcClaimsForOAuthTokenCall {
-                        accessTokenId: token_id,
-                    }
-                    .abi_encode();
-                    let craw = state.rpc.eth_call(state.session_manager, &cdata).await?;
-                    let claims = IOnChainSessionManagerView::getOidcClaimsForOAuthTokenCall::abi_decode_returns(&craw)
-                        .map_err(|e| format!("ABI decode oidc claims: {e}"))?;
-                    Ok(format_oidc_claims(&state, claims))
-                })
-                .await;
-            return match res {
-                Ok((status, body)) => json_response(status, body),
+                    Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "server_error", format!("ABI decode atomic OAuth PoP claims: {e}")),
+                },
                 Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e),
             };
         } else if pop_val.get("sessionId").is_some() {
@@ -421,39 +416,29 @@ async fn handle_userinfo(
                 Ok(p) => p,
                 Err(e) => return err_json(StatusCode::BAD_REQUEST, "invalid_request", e),
             };
-            let session_id = pop.sessionId;
-            let domain_hash = pop.domainHash;
-            let verify_data = IOnChainSessionManagerView::verifySessionPopViewCall {
+            // OPT-PERF-2 + RUST-SEC-1: Single atomic uncached eth_call (Session PoP + OIDC claims in one EVM execution)
+            let calldata = IOnChainSessionManagerView::verifySessionPopAndGetOidcClaimsCall {
                 pop,
                 signature: sig,
             }
             .abi_encode();
-            let cache_key = format!("ui_sess:{}", keccak256_str(&hex::encode(&verify_data)));
 
-            let res = state
-                .cached_json(&cache_key, || async {
-                    let vraw = state.rpc.eth_call(state.session_manager, &verify_data).await?;
-                    let vdec = IOnChainSessionManagerView::verifySessionPopViewCall::abi_decode_returns(&vraw)
-                        .map_err(|e| format!("ABI decode verifySessionPopView: {e}"))?;
-                    if !vdec.active {
-                        return Ok((
-                            StatusCode::UNAUTHORIZED,
-                            json!({ "error": "invalid_pop", "error_description": "Session PoP signature verification failed" }),
-                        ));
+            state.pop_direct_total.fetch_add(1, Ordering::Relaxed);
+            return match state.rpc.eth_call(state.session_manager, &calldata).await {
+                Ok(raw) => match IOnChainSessionManagerView::verifySessionPopAndGetOidcClaimsCall::abi_decode_returns(&raw) {
+                    Ok(res) => {
+                        if !res.popValid {
+                            return err_json(
+                                StatusCode::UNAUTHORIZED,
+                                "invalid_pop",
+                                "Session PoP signature verification failed",
+                            );
+                        }
+                        let (status, val) = format_oidc_claims(&state, res.claims);
+                        json_val(status, val)
                     }
-                    let cdata = IOnChainSessionManagerView::getOidcClaimsCall {
-                        sessionId: session_id,
-                        expectedDomainHash: domain_hash,
-                    }
-                    .abi_encode();
-                    let craw = state.rpc.eth_call(state.session_manager, &cdata).await?;
-                    let claims = IOnChainSessionManagerView::getOidcClaimsCall::abi_decode_returns(&craw)
-                        .map_err(|e| format!("ABI decode oidc claims: {e}"))?;
-                    Ok(format_oidc_claims(&state, claims))
-                })
-                .await;
-            return match res {
-                Ok((status, body)) => json_response(status, body),
+                    Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "server_error", format!("ABI decode atomic Session PoP claims: {e}")),
+                },
                 Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e),
             };
         }
@@ -499,14 +484,12 @@ async fn handle_verify_session(State(state): State<Arc<AppState>>, body: AxumByt
             signature: sig,
         }
         .abi_encode();
-        let cache_key = format!("vsess_pop:{}", keccak256_str(&hex::encode(&calldata)));
 
-        let res = state
-            .cached_json(&cache_key, || async {
-                let raw = state.rpc.eth_call(state.session_manager, &calldata).await?;
-                let d = IOnChainSessionManagerView::verifySessionPopViewCall::abi_decode_returns(&raw)
-                    .map_err(|e| format!("ABI decode verifySessionPopView: {e}"))?;
-                Ok((
+        // RUST-SEC-1: Never cache signed PoP responses
+        state.pop_direct_total.fetch_add(1, Ordering::Relaxed);
+        return match state.rpc.eth_call(state.session_manager, &calldata).await {
+            Ok(raw) => match IOnChainSessionManagerView::verifySessionPopViewCall::abi_decode_returns(&raw) {
+                Ok(d) => json_val(
                     StatusCode::OK,
                     json!({
                         "active": d.active,
@@ -515,12 +498,9 @@ async fn handle_verify_session(State(state): State<Arc<AppState>>, body: AxumByt
                         "evm_address": format!("{:?}", d.owner),
                         "roles": d.roles.to_string()
                     }),
-                ))
-            })
-            .await;
-
-        return match res {
-            Ok((status, body)) => json_response(status, body),
+                ),
+                Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "server_error", format!("ABI decode verifySessionPopView: {e}")),
+            },
             Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e),
         };
     }
@@ -594,12 +574,20 @@ async fn handle_metrics(State(state): State<Arc<AppState>>) -> Response {
          # HELP rust_adapter_cache_misses_total Direct Besu eth_call cache misses\n\
          # TYPE rust_adapter_cache_misses_total counter\n\
          rust_adapter_cache_misses_total {}\n\
+         # HELP rust_adapter_pop_direct_total Direct uncached cryptographic PoP verifications\n\
+         # TYPE rust_adapter_pop_direct_total counter\n\
+         rust_adapter_pop_direct_total {}\n\
+         # HELP rust_adapter_ws_heads_total WebSocket eth_subscribe(newHeads) notifications received\n\
+         # TYPE rust_adapter_ws_heads_total counter\n\
+         rust_adapter_ws_heads_total {}\n\
          # HELP rust_adapter_current_block Latest synchronized QBFT block number\n\
          # TYPE rust_adapter_current_block gauge\n\
          rust_adapter_current_block {}\n",
         state.requests_total.load(Ordering::Relaxed),
         state.cache_hits_total.load(Ordering::Relaxed),
         state.cache_misses_total.load(Ordering::Relaxed),
+        state.pop_direct_total.load(Ordering::Relaxed),
+        state.ws_heads_total.load(Ordering::Relaxed),
         state.current_block.load(Ordering::Relaxed),
     );
     let mut res = (StatusCode::OK, body).into_response();
@@ -671,7 +659,7 @@ fn decode_session_pop(v: &Value) -> Result<SessionPopAssertion, String> {
 #[tokio::main]
 async fn main() {
     let manifest = load_manifest().expect("Failed to load deployment manifest");
-    let rpc_url = std::env::var("BESU_RPC_URL").unwrap_or_else(|_| manifest.network.rpc_url.clone());
+    let rpc_urls = resolve_rpc_urls(&manifest.network.rpc_url);
     let host = std::env::var("ADAPTER_HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
     let port: u16 = std::env::var("ADAPTER_PORT")
         .ok()
@@ -683,11 +671,17 @@ async fn main() {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(500);
+    let ws_url_opt: Option<String> = match std::env::var("BESU_WS_URL") {
+        Ok(v) if v.trim().is_empty() || v.eq_ignore_ascii_case("off") => None,
+        Ok(v) => Some(v),
+        Err(_) => manifest.network.ws_url.clone(),
+    };
+    let ws_enabled = cache_enabled && ws_url_opt.is_some();
     let allow_unsigned_internal = std::env::var("ALLOW_UNSIGNED_INTERNAL_LOOKUP")
         .map(|v| v == "true")
         .unwrap_or(false);
 
-    let rpc = RpcClient::new(rpc_url).expect("Failed to create pooled RPC client");
+    let rpc = RpcClient::new_pool(rpc_urls).expect("Failed to create pooled RPC client");
     let auth_server = parse_address(&manifest.contracts.OAuthAuthorizationServer).expect("authServer addr");
     let token_manager = parse_address(&manifest.contracts.OAuthTokenManager).expect("tokenManager addr");
     let session_manager = parse_address(&manifest.contracts.OnChainSessionManager).expect("sessionManager addr");
@@ -698,6 +692,10 @@ async fn main() {
     }
 
     let initial_block = rpc.block_number().await.unwrap_or(0);
+    let current_block = Arc::new(AtomicU64::new(initial_block));
+    let block_cache = Arc::new(DashMap::new());
+    let ws_heads_total = Arc::new(AtomicU64::new(0));
+
     let state = Arc::new(AppState {
         rpc,
         manifest,
@@ -705,22 +703,37 @@ async fn main() {
         token_manager,
         session_manager,
         scope_names_by_hash,
-        scope_openid: keccak256_str("openid"),
         base_url: format!("http://{host}:{port}"),
         allow_unsigned_internal,
         cache_enabled,
-        current_block: AtomicU64::new(initial_block),
-        block_cache: DashMap::new(),
+        ws_enabled,
+        current_block: Arc::clone(&current_block),
+        block_cache: Arc::clone(&block_cache),
+        ws_heads_total: Arc::clone(&ws_heads_total),
         requests_total: AtomicU64::new(0),
         cache_hits_total: AtomicU64::new(0),
         cache_misses_total: AtomicU64::new(0),
+        pop_direct_total: AtomicU64::new(0),
     });
 
-    // Background block-head synchronizer: flushes block_cache immediately on every new QBFT block (zero stale reads!)
+    // OPT-PERF-3: Instant push-based WebSocket `eth_subscribe("newHeads")` cache flush + safety HTTP poll
     if state.cache_enabled {
+        if let Some(ws_url) = ws_url_opt {
+            spawn_ws_new_heads_watcher(
+                ws_url,
+                Arc::clone(&current_block),
+                Arc::clone(&block_cache),
+                Arc::clone(&ws_heads_total),
+            );
+        }
         let bg = Arc::clone(&state);
+        let effective_poll_ms = if ws_enabled {
+            std::cmp::max(block_poll_ms, 5000)
+        } else {
+            block_poll_ms
+        };
         tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(Duration::from_millis(block_poll_ms));
+            let mut ticker = tokio::time::interval(Duration::from_millis(effective_poll_ms));
             loop {
                 ticker.tick().await;
                 if let Ok(blk) = bg.rpc.block_number().await {
@@ -748,8 +761,9 @@ async fn main() {
 
     let addr: SocketAddr = format!("{host}:{port}").parse().expect("Invalid listen addr");
     println!(
-        "[rust-oauth-adapter] High-Performance Stateless Rust OIDC + OAuth 2.0 Gateway listening on http://{addr} (cache={})",
-        if cache_enabled { "block-synced" } else { "off" }
+        "[rust-oauth-adapter] High-Performance Stateless Rust OIDC + OAuth 2.0 Gateway listening on http://{addr} (cache={}, wsSync={})",
+        if cache_enabled { "block-synced" } else { "off" },
+        ws_enabled
     );
     let listener = tokio::net::TcpListener::bind(addr).await.expect("Failed to bind port");
     axum::serve(listener, app).await.expect("Server error");

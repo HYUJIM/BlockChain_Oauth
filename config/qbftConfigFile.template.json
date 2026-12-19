@@ -6,6 +6,8 @@
       "londonBlock": 0,
       "shanghaiTime": 0,
       "cancunTime": 0,
+      "pragueTime": 0,
+      "osakaTime": 0,
       "zeroBaseFee": true,
       "qbft": {
         "blockperiodseconds": 2,

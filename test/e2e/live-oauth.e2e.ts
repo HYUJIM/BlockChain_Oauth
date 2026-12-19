@@ -19,6 +19,7 @@
  */
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import http from "node:http";
 import path from "node:path";
 import { execSync } from "node:child_process";
 import { ethers, Contract } from "ethers";
@@ -118,10 +119,52 @@ async function run() {
   );
   assert.equal(await sdk.clientRegistry.openRegistration(), false, "openRegistration must be false by default");
   assert.equal(await sdk.authServer.hasRole(await sdk.authServer.GUARDIAN_ROLE(), guardian.address), true);
+  assert.equal(
+    (await sdk.authServer.identityRegistry()).toLowerCase(),
+    sdk.manifest.contracts.OnChainIdentityRegistry.toLowerCase(),
+    "OAuthAuthorizationServer must be wired to OnChainIdentityRegistry (CONTRACT-SEC-1)"
+  );
+
+  // INFRA-SEC-2: Sandboxed iframe `Origin: null` MUST be rejected with HTTP 403 on RPC Gateway!
+  const nullOriginRpc = await fetch("http://127.0.0.1:8545/", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Origin: "null" },
+    body: JSON.stringify({ jsonrpc: "2.0", method: "eth_chainId", params: [], id: 1 }),
+  });
+  assert.equal(nullOriginRpc.status, 403, "Origin: null MUST be rejected with 403 on HTTP RPC gateway (INFRA-SEC-2)");
+
+  // INFRA-SEC-1: Disallowed browser Origin on WebSocket proxy (:8546) MUST be rejected with HTTP 403 (CSWSH protection)!
+  const wsCheckStatus = (origin: string) =>
+    new Promise<number>((resolve, reject) => {
+      const req = http.request(
+        {
+          host: "127.0.0.1",
+          port: 8546,
+          path: "/",
+          method: "GET",
+          headers: {
+            Origin: origin,
+            Upgrade: "websocket",
+            Connection: "Upgrade",
+            "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
+            "Sec-WebSocket-Version": "13",
+          },
+        },
+        (res) => {
+          res.resume();
+          resolve(res.statusCode ?? 0);
+        }
+      );
+      req.on("error", reject);
+      req.end();
+    });
+  assert.equal(await wsCheckStatus("https://evil.example"), 403, "Disallowed Origin MUST be rejected with 403 on WS proxy (INFRA-SEC-1)");
+  assert.equal(await wsCheckStatus("null"), 403, "Origin: null MUST be rejected with 403 on WS proxy (INFRA-SEC-1/2)");
+
   const meta = await sdk.getServerMetadata();
   assert.equal(meta.protocolVersion, "2.1.0");
   console.log(
-    `  [PASS 1/9] Production Security Audit (Zero Keys in Manifest, ADMIN/TXPOOL Blocked, Timelock Owned All 6 UUPS Proxies, Block #${health.blockNumber})`
+    `  [PASS 1/9] Production Security Audit (Zero Keys, ADMIN/TXPOOL Blocked, CSWSH WS & Origin:null Blocked, Timelock Owned All 6 Proxies, Block #${health.blockNumber})`
   );
 
   // 2. Grant 1A: Direct Auth Code + PKCE S256 + Privacy-Preserving Encrypted Vault + Storage Pruning
@@ -272,6 +315,30 @@ async function run() {
   assert.equal(pkCheck.active, true, "Passkey P-256 session MUST be active on live Besu QBFT");
   assert.equal(pkCheck.authMethod, 1);
 
+  // OPT-PERF-1: Verify Besu Osaka native EIP-7951 P256VERIFY (0x100) precompile is active (~6,900 gas vs ~250k Solidity fallback!)
+  const eip7951TestVector = ethers.concat([
+    "0xbb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca605023",
+    "0x0000000000000000000000000000000000000000000000000000000000000005",
+    "0x0000000000000000000000000000000000000000000000000000000000000001",
+    "0xa71af64de5126a4a4e02b7922d66ce9415ce88a4c9d25514d91082c8725ac957",
+    "0x5d47723c8fbe580bb369fec9c2665d8e30a435b9932645482e7c9f11e872296b",
+  ]);
+  const precompileRes = await sdk.provider.call({
+    to: "0x0000000000000000000000000000000000000100",
+    data: eip7951TestVector,
+  });
+  assert.equal(
+    precompileRes,
+    "0x0000000000000000000000000000000000000000000000000000000000000001",
+    "EIP-7951 P256VERIFY (0x100) native precompile MUST be active on Besu Osaka genesis"
+  );
+  const pkReceipt = await sdk.provider.getTransactionReceipt(pkSess.txHash);
+  assert.ok(pkReceipt, "Missing receipt for loginWithPasskey");
+  assert.ok(
+    pkReceipt.gasUsed < 380_000n,
+    `Expected EIP-7951 native P-256 loginWithPasskey gas < 380k (Solidity fallback is ~550k+), got ${pkReceipt.gasUsed}`
+  );
+
   await authSdk.setMfaRequired(loginUser, true);
   const dev2Key = ethers.Wallet.createRandom().connect(sdk.provider);
   const mfaSess = await authSdk.loginWithMfa(
@@ -296,7 +363,9 @@ async function run() {
     "GET:/api/secret",
     BigInt(Date.now())
   );
-  console.log(`  [PASS 7/9] On-Chain Login Layer: Real WebAuthn P-256 Passkey + Dual-Factor MFA (AAL3) Verified Live`);
+  console.log(
+    `  [PASS 7/9] On-Chain Login Layer: Real WebAuthn P-256 Passkey (EIP-7951 gasUsed=${pkReceipt.gasUsed}) + Dual-Factor MFA (AAL3) Verified Live`
+  );
 
   // 8. Stateless HTTP OAuth 2.0 + OpenID Connect (OIDC) Standards Adapter (RFC 8414, OIDC Discovery, UserInfo, Introspect, Verify-Session)
   const adapterServer = createStatelessOAuthAdapter(sdk);

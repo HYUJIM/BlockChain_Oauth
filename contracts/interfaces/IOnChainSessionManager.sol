@@ -2,6 +2,7 @@
 pragma solidity ^0.8.28;
 
 import {IOnChainAuthTypes} from "./IOnChainAuthTypes.sol";
+import {IOAuthTypes} from "./IOAuthTypes.sol";
 
 interface IOnChainSessionManager is IOnChainAuthTypes {
     event SessionCreated(
@@ -80,6 +81,16 @@ interface IOnChainSessionManager is IOnChainAuthTypes {
 
     function getOidcClaims(bytes32 sessionId, bytes32 expectedDomainHash) external view returns (OidcClaims memory);
     function getOidcClaimsForOAuthToken(bytes32 accessTokenId) external view returns (OidcClaims memory);
+
+    function verifyOAuthPopAndGetOidcClaims(
+        IOAuthTypes.PopAssertion calldata pop,
+        bytes calldata signature
+    ) external view returns (bool popValid, OidcClaims memory claims);
+
+    function verifySessionPopAndGetOidcClaims(
+        SessionPopAssertion calldata pop,
+        bytes calldata signature
+    ) external view returns (bool popValid, OidcClaims memory claims);
 
     function pruneExpiredSessions(bytes32[] calldata sessionIds) external returns (uint256 pruned);
 }

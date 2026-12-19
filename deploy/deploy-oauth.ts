@@ -252,10 +252,11 @@ async function main() {
   const sessionManager = await ethers.getContractAt("OnChainSessionManager", smProxy.proxyAddress);
   console.log(`  [Core 7/7] OnChainSessionManager:   ${smProxy.proxyAddress} (impl ${smProxy.implementationAddress})`);
 
-  // Wire bidirectional session wipe hook + cross-layer OAuth TokenManager identity freeze/deactivation kill-switch
+  // Wire bidirectional session wipe hook + cross-layer OAuth TokenManager & AuthServer identity freeze/deactivation kill-switch
   await (await identityRegistry.setSessionManager(smProxy.proxyAddress, txOpts)).wait();
   await (await tokenManager.setIdentityRegistry(idProxy.proxyAddress, txOpts)).wait();
-  console.log(`  -> Wired OnChainSessionManager + OAuthTokenManager <-> OnChainIdentityRegistry kill-switch`);
+  await (await authServer.setIdentityRegistry(idProxy.proxyAddress, txOpts)).wait();
+  console.log(`  -> Wired OnChainSessionManager + OAuthTokenManager + OAuthAuthorizationServer <-> OnChainIdentityRegistry kill-switch`);
 
   // 4. Seed canonical OAuth 2.0 scopes
   console.log(`[deploy-oauth] Seeding ${DEFAULT_SCOPES.length} canonical OAuth 2.0 scopes...`);
@@ -388,6 +389,18 @@ async function main() {
   if (fs.existsSync(validatorsPath)) {
     validators = JSON.parse(fs.readFileSync(validatorsPath, "utf8"));
   }
+  let effectiveBlockPeriod = networkConfig.blockPeriodSeconds;
+  const genesisPath = path.join(rootDir, "network", "genesis.json");
+  if (fs.existsSync(genesisPath)) {
+    try {
+      const genesisObj = JSON.parse(fs.readFileSync(genesisPath, "utf8"));
+      if (typeof genesisObj?.config?.qbft?.blockperiodseconds === "number") {
+        effectiveBlockPeriod = genesisObj.config.qbft.blockperiodseconds;
+      }
+    } catch {
+      // fallback to networkConfig.blockPeriodSeconds
+    }
+  }
 
   // SECURITY INVARIANT: ZERO private keys are ever emitted to deployments/ or dashboard/!
   const manifest = {
@@ -410,7 +423,7 @@ async function main() {
       chainId: Number(net.chainId),
       rpcUrl: networkConfig.rpcUrl,
       wsUrl: networkConfig.wsUrl,
-      blockPeriodSeconds: networkConfig.blockPeriodSeconds,
+      blockPeriodSeconds: effectiveBlockPeriod,
       consensus: "QBFT",
       zeroGas: true,
     },

@@ -189,16 +189,78 @@ check(
   /function loginWithPasskey[\s\S]*?if \(id\.mfaRequired\) revert OnChainAuthErrors\.MfaRequired/.test(sessionMgrSrc)
 );
 
+check(
+  "OAuthAuthorizationServer rejects frozen/deactivated identities at authorize() & revealDeviceDecision() (CONTRACT-SEC-1)",
+  /function _createAuthorizationCode[\s\S]*?identityRegistry\.isOwnerUsableForIssuedAt\(subject/.test(authServerSrc) &&
+  /function revealDeviceDecision[\s\S]*?identityRegistry\.isOwnerUsableForIssuedAt\(msg\.sender/.test(authServerSrc)
+);
+check(
+  "OnChainSessionManager provides single-RPC atomic PoP + OIDC Claims views (OPT-PERF-2)",
+  /function verifyOAuthPopAndGetOidcClaims/.test(sessionMgrSrc) &&
+  /function verifySessionPopAndGetOidcClaims/.test(sessionMgrSrc)
+);
+check(
+  "HTTP Adapter uses single-RPC atomic PoP + OIDC views on /oauth/userinfo (OPT-PERF-2)",
+  /verifyOAuthPopAndGetOidcClaims/.test(adapterSrc) && /verifySessionPopAndGetOidcClaims/.test(adapterSrc)
+);
+const rustAdapterSrc = fs.readFileSync(path.join(rootDir, "rust-services/src/bin/adapter.rs"), "utf8");
+const rustVerifyPopFn = rustAdapterSrc.slice(
+  rustAdapterSrc.indexOf("async fn handle_verify_pop"),
+  rustAdapterSrc.indexOf("async fn handle_userinfo")
+);
+const rustUserInfoFn = rustAdapterSrc.slice(
+  rustAdapterSrc.indexOf("async fn handle_userinfo"),
+  rustAdapterSrc.indexOf("async fn handle_verify_session")
+);
+check(
+  "Rust Adapter NEVER caches signed PoP responses (RUST-SEC-1) & uses atomic PoP+OIDC RPC (OPT-PERF-2)",
+  !/cached_json/.test(rustVerifyPopFn) &&
+  !/cached_json/.test(rustUserInfoFn) &&
+  /verifyOAuthPopAndGetOidcClaimsCall/.test(rustUserInfoFn) &&
+  /verifySessionPopAndGetOidcClaimsCall/.test(rustUserInfoFn)
+);
+check(
+  "Rust Adapter uses WebSocket eth_subscribe(newHeads) & multi-validator RPC pool (OPT-PERF-3)",
+  /spawn_ws_new_heads_watcher/.test(rustAdapterSrc) && /resolve_rpc_urls/.test(rustAdapterSrc)
+);
+
 // Infrastructure invariants
 const composeSrc = fs.readFileSync(path.join(rootDir, "docker-compose.yml"), "utf8");
 const nginxSrc = fs.readFileSync(path.join(rootDir, "gateway/nginx.conf"), "utf8");
+const qbftTemplateSrc = fs.readFileSync(path.join(rootDir, "config/qbftConfigFile.template.json"), "utf8");
+const backupScriptSrc = fs.readFileSync(path.join(rootDir, "scripts/backup-validators.sh"), "utf8");
 check("docker-compose.yml: ADMIN RPC disabled", !/--rpc-http-api=[^\n]*ADMIN/.test(composeSrc));
 check("docker-compose.yml: TXPOOL RPC disabled", !/--rpc-http-api=[^\n]*TXPOOL/.test(composeSrc));
 check("docker-compose.yml: Besu P2P node permissioning enabled", /--permissions-nodes-config-file-enabled/.test(composeSrc));
 check("docker-compose.yml: Besu Prometheus metrics enabled", /--metrics-enabled/.test(composeSrc));
+check(
+  "docker-compose.yml: Container least-privilege hardening (no-new-privileges + cap_drop ALL) (DOCKER-SEC-1)",
+  /no-new-privileges:true/.test(composeSrc) && /cap_drop:\s*\n\s*-\s*ALL/.test(composeSrc)
+);
+check(
+  "docker-compose.yml: All 4 validators expose WS RPC for 4-node WS HA (INFRA-SEC-1)",
+  (composeSrc.match(/--rpc-ws-enabled/g) || []).length === 4
+);
 check("nginx.conf: TLS 1.3 + HTTPS :8443 configured", /listen 8443 ssl;/.test(nginxSrc) && /TLSv1\.3/.test(nginxSrc));
 check("nginx.conf: Strict CSP without unsafe-inline", /script-src 'self'/.test(nginxSrc) && !/unsafe-inline/.test(nginxSrc));
 check("nginx.conf: Per-IP rate limiting configured", /limit_req_zone/.test(nginxSrc));
+check(
+  "nginx.conf: Blocks sandboxed iframe `Origin: null` CORS bypass (INFRA-SEC-2)",
+  !/"null"\s+"null"/.test(nginxSrc)
+);
+check(
+  "nginx.conf: Enforces CSWSH Origin allowlist & 4-node HA failover on :8546 and :8444 WS/WSS (INFRA-SEC-1)",
+  (nginxSrc.match(/172\.28\.0\.1[1-4]:8546/g) || []).length === 4 &&
+  (nginxSrc.match(/if \(\$origin_check = "has_origin_disallowed"\) \{ return 403; \}/g) || []).length >= 4
+);
+check(
+  "qbftConfigFile.template.json: Enables Osaka/EIP-7951 native P256VERIFY precompile (OPT-PERF-1)",
+  /"pragueTime":\s*0/.test(qbftTemplateSrc) && /"osakaTime":\s*0/.test(qbftTemplateSrc)
+);
+check(
+  "backup-validators.sh: Supports AES-256-CBC PBKDF2 (210k) encryption & decrypt subcommand (DOCKER-SEC-1)",
+  /openssl enc -aes-256-cbc -pbkdf2 -iter 210000/.test(backupScriptSrc) && /decrypt\)/.test(backupScriptSrc)
+);
 
 // Dashboard security invariants
 const dashHtml = fs.readFileSync(path.join(rootDir, "dashboard/index.html"), "utf8");
@@ -207,6 +269,12 @@ check("dashboard/index.html: Zero inline <script> blocks (Strict CSP compliant)"
 check("dashboard/index.html: Zero inline event handlers (onclick/onsubmit)", !/\son[a-z]+\s*=/.test(dashHtml));
 check("dashboard/app.js: Zero innerHTML DOM sinks", !/\.innerHTML\s*=/.test(dashJs));
 check("dashboard/app.js: Uses real Web Crypto PBKDF2 + AES-GCM (zero XOR cipher)", /name:\s*"AES-GCM"/.test(dashJs) && /name:\s*"PBKDF2"/.test(dashJs));
+check(
+  "dashboard/app.js: Supports real Hardware FIDO2 WebAuthn (navigator.credentials) + DER low-s parsing (OPT-PERF-5)",
+  /navigator\.credentials\.create/.test(dashJs) &&
+  /navigator\.credentials\.get/.test(dashJs) &&
+  /parseAsn1DerEcdsaSignature/.test(dashJs)
+);
 
 // Manifest zero-secret check (if already deployed)
 const manifestPath = path.join(rootDir, "deployments/besu-qbft.json");

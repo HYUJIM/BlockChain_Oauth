@@ -1,6 +1,16 @@
 x-besu-common: &besu-common
   image: ${BESU_IMAGE:-hyperledger/besu:latest}
   restart: unless-stopped
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+  cap_add:
+    - CHOWN
+    - DAC_OVERRIDE
+    - FOWNER
+    - SETGID
+    - SETUID
   environment:
     BESU_OPTS: "-Xmx512m"
   healthcheck:
@@ -66,6 +76,10 @@ services:
       - --rpc-http-host=0.0.0.0
       - --rpc-http-port=8545
       - --rpc-http-api=ETH,NET,QBFT,WEB3
+      - --rpc-ws-enabled
+      - --rpc-ws-host=0.0.0.0
+      - --rpc-ws-port=8546
+      - --rpc-ws-api=ETH,NET,QBFT,WEB3
       - --metrics-enabled
       - --metrics-host=0.0.0.0
       - --metrics-port=9545
@@ -99,6 +113,10 @@ services:
       - --rpc-http-host=0.0.0.0
       - --rpc-http-port=8545
       - --rpc-http-api=ETH,NET,QBFT,WEB3
+      - --rpc-ws-enabled
+      - --rpc-ws-host=0.0.0.0
+      - --rpc-ws-port=8546
+      - --rpc-ws-api=ETH,NET,QBFT,WEB3
       - --metrics-enabled
       - --metrics-host=0.0.0.0
       - --metrics-port=9545
@@ -132,6 +150,10 @@ services:
       - --rpc-http-host=0.0.0.0
       - --rpc-http-port=8545
       - --rpc-http-api=ETH,NET,QBFT,WEB3
+      - --rpc-ws-enabled
+      - --rpc-ws-host=0.0.0.0
+      - --rpc-ws-port=8546
+      - --rpc-ws-api=ETH,NET,QBFT,WEB3
       - --metrics-enabled
       - --metrics-host=0.0.0.0
       - --metrics-port=9545
@@ -153,6 +175,15 @@ services:
     image: nginx:alpine
     container_name: besu-rpc-gateway
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - SETGID
+      - SETUID
     depends_on:
       validator-1:
         condition: service_healthy
@@ -187,6 +218,10 @@ services:
     image: prom/prometheus:latest
     container_name: besu-oauth-prometheus
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
@@ -202,6 +237,10 @@ services:
     image: grafana/grafana:latest
     container_name: besu-oauth-grafana
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     depends_on:
       - prometheus
     environment:
@@ -222,6 +261,10 @@ services:
       context: .
       dockerfile: Dockerfile.deployer
     container_name: besu-oauth-deployer
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     depends_on:
       rpc-gateway:
         condition: service_healthy

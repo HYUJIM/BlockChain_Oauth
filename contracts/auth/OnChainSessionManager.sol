@@ -452,7 +452,7 @@ contract OnChainSessionManager is
     function getOidcClaims(
         bytes32 sessionId,
         bytes32 expectedDomainHash
-    ) external view override returns (OidcClaims memory claims) {
+    ) public view override returns (OidcClaims memory claims) {
         (bool active, bytes32 identityId, , , , AuthMethod authMethod, uint64 expiresAt) = verifySession(
             sessionId,
             expectedDomainHash
@@ -485,7 +485,7 @@ contract OnChainSessionManager is
      */
     function getOidcClaimsForOAuthToken(
         bytes32 accessTokenId
-    ) external view override returns (OidcClaims memory claims) {
+    ) public view override returns (OidcClaims memory claims) {
         IOAuthTypes.IntrospectionResult memory info = tokenManager.introspect(accessTokenId);
         if (!info.active || info.tokenType != IOAuthTypes.TokenType.ACCESS) return claims;
 
@@ -540,6 +540,32 @@ contract OnChainSessionManager is
                 mfaEnabled: false,
                 acr: _acrForMethod(AuthMethod.OAUTH_TOKEN)
             });
+    }
+
+    /**
+     * @notice OPT-PERF-2: Single-RPC atomic OAuth DPoP verification + OIDC UserInfo claims lookup.
+     *         Eliminates the 2nd sequential `eth_call` AND closes cross-block TOCTOU windows.
+     */
+    function verifyOAuthPopAndGetOidcClaims(
+        IOAuthTypes.PopAssertion calldata pop,
+        bytes calldata signature
+    ) external view override returns (bool popValid, OidcClaims memory claims) {
+        (bool ok, , ) = tokenManager.verifyPopView(pop, OnChainAuthConstants.SCOPE_OPENID, signature);
+        if (!ok) return (false, claims);
+        return (true, getOidcClaimsForOAuthToken(pop.tokenId));
+    }
+
+    /**
+     * @notice OPT-PERF-2: Single-RPC atomic Session PoP verification + OIDC UserInfo claims lookup.
+     *         Eliminates the 2nd sequential `eth_call` AND closes cross-block TOCTOU windows.
+     */
+    function verifySessionPopAndGetOidcClaims(
+        SessionPopAssertion calldata pop,
+        bytes calldata signature
+    ) external view override returns (bool popValid, OidcClaims memory claims) {
+        (bool ok, , , ) = verifySessionPopView(pop, signature);
+        if (!ok) return (false, claims);
+        return (true, getOidcClaims(pop.sessionId, pop.domainHash));
     }
 
     // ── Permissionless Storage Garbage Collection (GC) ────────────────────────

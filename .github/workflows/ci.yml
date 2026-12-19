@@ -114,7 +114,7 @@ jobs:
           echo "$CERT_TEXT" | grep -q "DNS:rpc-gateway"
           echo "$CERT_TEXT" | grep -q "IP Address:127.0.0.1"
 
-          # 3. Verify backup-validators.sh on this distro's GNU tar & date (zero validator key leak)
+          # 3. Verify backup-validators.sh (plain + AES-256-CBC PBKDF2 encrypted + decrypt roundtrip, zero key leak)
           mkdir -p network/nodes/validator-1/data deployments
           echo '{"config":{}}' > network/genesis.json
           echo '[]' > network/static-nodes.json
@@ -130,8 +130,13 @@ jobs:
             echo "ERROR: Validator private key leaked into backup archive!" >&2
             exit 1
           fi
+          BACKUP_PASSPHRASE="ci-test-passphrase-2026" bash ./scripts/backup-validators.sh backup
+          ENC_ARCHIVE="$(ls -1t backups/besu-oauth-snapshot-*.tar.gz.enc | head -n 1)"
+          test "$(stat -c '%a' "$ENC_ARCHIVE")" = "600"
+          BACKUP_PASSPHRASE="ci-test-passphrase-2026" bash ./scripts/backup-validators.sh decrypt "$ENC_ARCHIVE" backups/decrypted-check.tar.gz
+          tar -tzf backups/decrypted-check.tar.gz | grep -q "^network/genesis.json$"
           rm -rf network deployments backups gateway/certs
-          echo "[OK] Distro shell, OpenSSL TLS, and tar backup checks passed."
+          echo "[OK] Distro shell, OpenSSL TLS, and plain+encrypted tar backup checks passed."
 
       - name: Compile Solidity 0.8.28 (Cancun + viaIR) & TypeScript typecheck
         shell: bash
@@ -238,12 +243,13 @@ jobs:
           fi
           echo "[OK] Live monitor, GC worker, and zero-key backup verified."
 
-      - name: Build & verify Rust OIDC/OAuth Gateway + Security Monitor live against Besu QBFT
+      - name: Build & verify Rust OIDC/OAuth Gateway, Security Monitor & Pure-Rust Storage GC live against Besu QBFT
         if: matrix.os == 'ubuntu-24.04'
         run: |
           set -euo pipefail
           npm run rust:build
           ./rust-services/target/release/rust-security-monitor --once
+          ./rust-services/target/release/rust-storage-gc --once
           BENCH_REQUESTS=100 BENCH_CONCURRENCY=16 npm run bench:adapter
 
       - name: Verify prod-mode genesis (zero dev accounts) & non-root Linux reset
