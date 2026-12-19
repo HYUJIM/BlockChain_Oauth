@@ -29,7 +29,6 @@ const MAX_BODY_BYTES = 16 * 1024;
 // By default, `/oauth/userinfo` and `/auth/verify-session` REQUIRE cryptographic Proof-of-Possession (PoP).
 // Only enable unsigned lookup inside an isolated private backend network (never internet-facing).
 const ALLOW_UNSIGNED_INTERNAL_LOOKUP = process.env.ALLOW_UNSIGNED_INTERNAL_LOOKUP === "true";
-const SCOPE_OPENID = computeScopeId("openid");
 
 function sendJson(res: http.ServerResponse, status: number, payload: unknown) {
   const body = JSON.stringify(payload, (_k, v) => (typeof v === "bigint" ? v.toString() : v), 2);
@@ -175,8 +174,8 @@ export function createStatelessOAuthAdapter(sdk?: OnChainOAuthClient) {
         if (bodyObj.pop && typeof bodyObj.signature === "string") {
           const pop = bodyObj.pop as Record<string, string | number>;
           if (typeof pop.tokenId === "string" && /^0x[0-9a-fA-F]{64}$/.test(pop.tokenId)) {
-            // Cryptographic OAuth 2.0 DPoP verification (`cnfKey` signature + live `openid` scope)
-            const [popOk] = await client.tokenManager.verifyPopView(
+            // OPT-PERF-2: Single-RPC atomic OAuth DPoP verification + OIDC UserInfo claims lookup
+            const [popOk, oidcClaims] = await client.sessionManager.verifyOAuthPopAndGetOidcClaims(
               {
                 tokenId: pop.tokenId,
                 targetResource: String(pop.targetResource),
@@ -184,16 +183,15 @@ export function createStatelessOAuthAdapter(sdk?: OnChainOAuthClient) {
                 nonce: BigInt(pop.nonce),
                 deadline: BigInt(pop.deadline),
               },
-              SCOPE_OPENID,
               bodyObj.signature
             );
             if (!popOk) {
               return sendJson(res, 401, { error: "invalid_pop", error_description: "OAuth DPoP signature verification failed" });
             }
-            claims = await client.sessionManager.getOidcClaimsForOAuthToken(pop.tokenId);
+            claims = oidcClaims;
           } else if (typeof pop.sessionId === "string" && /^0x[0-9a-fA-F]{64}$/.test(pop.sessionId)) {
-            // Cryptographic On-Chain Session PoP verification (`sessionKey` signature + domainHash)
-            const [sessPopOk] = await client.sessionManager.verifySessionPopView(
+            // OPT-PERF-2: Single-RPC atomic Session PoP verification + OIDC UserInfo claims lookup
+            const [sessPopOk, oidcClaims] = await client.sessionManager.verifySessionPopAndGetOidcClaims(
               {
                 sessionId: pop.sessionId,
                 domainHash: String(pop.domainHash),
@@ -206,7 +204,7 @@ export function createStatelessOAuthAdapter(sdk?: OnChainOAuthClient) {
             if (!sessPopOk) {
               return sendJson(res, 401, { error: "invalid_pop", error_description: "Session PoP signature verification failed" });
             }
-            claims = await client.sessionManager.getOidcClaims(pop.sessionId, String(pop.domainHash));
+            claims = oidcClaims;
           } else {
             return sendJson(res, 400, { error: "invalid_request", error_description: "PoP must include 32-byte tokenId or sessionId" });
           }

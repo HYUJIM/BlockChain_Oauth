@@ -9,12 +9,12 @@
 | 영역 | 구현된 프로덕션 하드닝 |
 |---|---|
 | **거버넌스 & 업그레이드** | 전 코어 컨트랙트 **ERC-1967 UUPS 업그레이드 가능 프록시** 배포. 모든 Admin·Upgrader 권한을 **M-of-N Multisig(`OAuthMultisig`) + Timelock(`OAuthTimelock`)**으로 이관하고 배포자 EOA 권한을 즉시 **영구 포기(Renounce)**. 비상 대응 전용 `GUARDIAN_ROLE`은 Timelock 대기 없이 즉시 `pause()`·토큰/클라이언트 폐기만 가능(해제/업그레이드 불가). |
-| **네트워크 & RPC 방어** | Besu 네이티브 **P2P 노드 화이트리스트(`permissions_config.toml`)** 활성화. 모든 노드에서 `ADMIN`/`TXPOOL`/`DEBUG` RPC 전면 비활성화 및 내부 서브넷 격리. 앞단 **Nginx HA RPC Gateway(`gateway/nginx.conf`)**가 Per-IP 레이트 리미팅, 64KB 요청 크기 제한, 엄격한 CORS, **4노드 자동 장애조치(Primary `validator-1` 중단 시 자동 백업 라우팅)** 제공. |
-| **키 관리 & 제로 시크릿** | `deployments/besu-qbft.json` 및 `dashboard/deployment.js`에 **개인키 0건 포함**. Validator 키 파일 `chmod 600` 제한. `--mode prod` 실행 시 테스트 제네시스 계정 전면 제거. |
-| **Zero-Gas 스팸 방어 & 스토리지 GC** | `OAuthClientRegistry.openRegistration = false` 기본값(검증된 클라이언트만 등록). 만료·소비된 인가 코드, 기기 코드, 토큰을 누구나 정리할 수 있는 **무허가 스토리지 가비지 컬렉션(`pruneExpiredAuthCodes`, `pruneExpiredDeviceCodes`, `pruneExpiredTokens`)** 제공(RFC 9700 재사용 탐지 무결성 보존). |
+| **네트워크 & RPC 방어** | Besu 네이티브 **P2P 노드 화이트리스트(`permissions_config.toml`)** 활성화. 모든 노드에서 `ADMIN`/`TXPOOL`/`DEBUG` RPC 전면 비활성화 및 내부 서브넷 격리. 앞단 **Nginx HA RPC Gateway(`gateway/nginx.conf`)**가 Per-IP 레이트 리미팅, 64KB 요청 크기 제한, **`Origin: null` 샌드박스 우회 차단**, **WS/WSS(`:8546`/`:8444`) CSWSH Origin 검증 및 4노드 WS/HTTP 자동 장애조치** 제공. 전 컨테이너에 `no-new-privileges:true` 및 `cap_drop: [ALL]` 최소 권한 적용. |
+| **키 관리 & 암호화 백업** | `deployments/besu-qbft.json` 및 `dashboard/deployment.js`에 **개인키 0건 포함**. Validator 키 파일 `chmod 600` 제한. `--mode prod` 실행 시 테스트 제네시스 계정 전면 제거. `BACKUP_PASSPHRASE` 설정 시 `backup-validators.sh`가 **OpenSSL AES-256-CBC (PBKDF2 210,000 iter)** 암호화 백업(`.tar.gz.enc`) 및 `decrypt` 복호화 지원. |
+| **Zero-Gas 스팸 방어 & 스토리지 GC** | `OAuthClientRegistry.openRegistration = false` 기본값(검증된 클라이언트만 등록). 만료·소비된 인가 코드, 기기 코드, 토큰, 세션을 정리하는 **무허가 스토리지 GC**를 Node.js(`ops/storage-gc-worker.ts`) 및 **순수 Rust 초경량 바이너리(`rust-storage-gc`, 3.8MB · 0-ETH 임시 키 서명)**로 제공. `OAuthAuthorizationServer`도 `OnChainIdentityRegistry`에 직접 연동해 동결 계정의 인가 코드 발급(`authorize`/`revealDeviceDecision`)을 선제 차단. |
 | **프라이버시 & GDPR 준수** | Device Flow(`RFC 8628`)는 로컬 생성 `userCode`의 **해시(`userCodeHash`)만 온체인 등록/방출**(평문 로그 제로) + 승인 시 `clientId`·`scopesHash` 명시 검증으로 피싱 차단. `SampleResourceVault`는 평문 PII 대신 **암호화 커밋먼트·암호문 바이트**만 저장하고 **GDPR 삭제권(`eraseOwnData`)** 지원. |
-| **블록체인 로그인 & OIDC** | `OnChainIdentityRegistry` + `WebAuthnP256Verifier` + `OnChainSessionManager`(UUPS)가 중앙 비밀번호 DB 없이 **W3C DID(`did:besu:13370:...`)**, **실제 온체인 WebAuthn/Passkey(OpenZeppelin `WebAuthn.sol` + `P256.sol` secp256r1 + `rpIdHash` 피싱 차단 + `UV=1`)**, **SIWE/EIP-712**, **Dual-Factor MFA(AAL3)**, **다중 기기 세션 & O(1) 일괄 로그아웃**, **M-of-N Social Recovery + Timelock(복구 시 기존 Passkey 전면 폐기)**, **실시간 계정 동결(OAuth 토큰 연쇄 차단)**, **운영 닫힌 등록(`openIdentityRegistration=false`) & 예약 핸들 보호**, **OIDC Claims 브리지** 제공. |
-| **기존 HTTP 시스템 연동 & Rust 엣지** | 선택형 **100% 무상태 HTTP 표준 어댑터**(`adapter/server.ts` 및 고성능 **Rust `rust-services/`** — `axum` + `alloy` + 제로-스테일 블록 동기화 캐시)가 DB·개인키 없이 `GET /.well-known/openid-configuration`, `GET /.well-known/oauth-authorization-server`, `GET\|POST /oauth/userinfo`(기본 PoP 서명 필수), `POST /auth/verify-session`(기본 PoP 필수), `POST /oauth/introspect`, `POST /oauth/verify-pop`을 온체인 컨트랙트로 직접 중계. |
+| **블록체인 로그인 & OIDC** | `OnChainIdentityRegistry` + `WebAuthnP256Verifier` + `OnChainSessionManager`(UUPS)가 중앙 비밀번호 DB 없이 **W3C DID(`did:besu:13370:...`)**, **Besu Osaka 네이티브 EIP-7951 `P256VERIFY(0x100)` 프리컴파일 가속 WebAuthn/Passkey**(대시보드에서 실제 **하드웨어 FIDO2 `navigator.credentials` TouchID/FaceID/YubiKey** 및 Web Crypto RAM 모드 선택 가능), **SIWE/EIP-712**, **Dual-Factor MFA(AAL3)**, **다중 기기 세션 & O(1) 일괄 로그아웃**, **M-of-N Social Recovery + Timelock(복구 시 기존 Passkey 전면 폐기)**, **실시간 계정 동결(OAuth 토큰 연쇄 차단)**, **단일 RPC 원자적 `verify*PopAndGetOidcClaims` 조회** 제공. |
+| **기존 HTTP 시스템 연동 & Rust 엣지** | 선택형 **100% 무상태 HTTP 표준 어댑터**(`adapter/server.ts` 및 고성능 **Rust `rust-services/`** — `axum` + `alloy` + **멀티 Validator RPC 페일오버 풀** + **WebSocket `eth_subscribe("newHeads")` 즉각 캐시 플러시** + **PoP 무캐시 직접 검증**)가 DB·개인키 없이 OIDC/OAuth 표준 엔드포인트를 온체인 컨트랙트로 중계. Rust 보안 모니터는 `ALERT_WEBHOOK_URL` 실시간 웹훅 알림 지원. |
 
 ---
 
@@ -48,9 +48,10 @@ cp .env.example .env
 | `npm run ops:monitoring:up` | Prometheus(`:9090`) + 사전 구성된 Grafana 대시보드(`:3000`) 기동 |
 | `npm run ops:backup` | Validator/배포 설정 스냅샷 백업 (Validator 개인키 자동 제외) |
 | `npm run adapter:start` | 선택형 100% 무상태 HTTP OAuth 2.0/OIDC 어댑터 기동 (`http://127.0.0.1:8080`, 기본 PoP 필수) |
-| `npm run rust:build` | 고성능 Rust OIDC/OAuth HTTP 게이트웨이 & 보안 모니터 릴리즈 빌드 (`rust-services/`) |
-| `npm run rust:adapter` | Rust (`axum` + `alloy`) 블록-동기 제로-스테일 캐시 HTTP OIDC/OAuth 게이트웨이 기동 (`:8081`) |
-| `npm run rust:monitor` | Rust 초경량 24/7 보안 이벤트 모니터 & Prometheus `/metrics` 익스포터 (`:9101`) |
+| `npm run rust:build` | 고성능 Rust OIDC/OAuth 게이트웨이 · 보안 모니터 · 스토리지 GC 3종 릴리즈 빌드 (`rust-services/`) |
+| `npm run rust:adapter` | Rust (`axum` + `alloy`) WS `newHeads` 블록-동기 캐시 & 멀티-RPC 페일오버 OIDC/OAuth 게이트웨이 기동 (`:8081`) |
+| `npm run rust:monitor` | Rust 초경량 24/7 보안 이벤트 모니터, 웹훅 알림(`ALERT_WEBHOOK_URL`) & Prometheus `/metrics` (`:9101`) |
+| `npm run rust:gc` | 순수 Rust 무허가 0-ETH 스토리지 GC 워커 (`--once` 크론잡 지원) |
 | `npm run bench:adapter` | Node.js vs Rust(무캐시 / 블록-동기 캐시) 라이브 Besu QBFT HTTP 검증 벤치마크 |
 | `npm run demo:cli -- --all` | 4대 Grant + 암호화 Vault + 스토리지 GC 전체 CLI 시연 |
 | `npm run test:e2e` | 라이브 4노드 보안 감사 + HTTP 어댑터 + **Primary `validator-1` 중단 HA/BFT 장애조치** E2E |
@@ -71,8 +72,8 @@ cp .env.example .env
 
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml)에서 `main` 대상 PR 및 푸시마다 아래 2계층 자동 검증을 수행합니다.
 
-1. **멀티 리눅스 배포판 매트릭스 (`linux-distro-matrix`)**: **Ubuntu 22.04 LTS**, **Ubuntu 24.04 LTS**, **Debian 12 (Bookworm)**, **Kali Linux (Rolling)**, **Rocky Linux 9 (RHEL 9)** 공식 컨테이너에서 셸 스크립트 구문·네이티브 OpenSSL ECDSA P-256 TLS 인증서 생성·GNU `tar` 제로키 백업·Solidity `0.8.28` 컴파일·TypeScript 타입체크·113항목 정적 보안 감사·단위/거버넌스/레드팀/75회 퍼징 전수 실행
-2. **라이브 4노드 Besu QBFT + HA/BFT E2E (`live-besu-e2e-linux`)**: Ubuntu 22.04 / 24.04 호스트에서 원클릭 부트스트랩, 비루트 Linux 권한 호환성, 8/8 라이브 E2E(Primary `validator-1` 중단 HA/BFT 장애조치 포함), Rocky 9/Kali 라이브 TLS 1.3·RPC 연동, CLI 데모, 실시간 보안 모니터·GC·백업, `DEPLOY_MODE=prod` 제로 테스트 계정 제네시스 검증
+1. **멀티 리눅스 배포판 매트릭스 (`linux-distro-matrix`)**: **Ubuntu 22.04 LTS**, **Ubuntu 24.04 LTS**, **Debian 12 (Bookworm)**, **Kali Linux (Rolling)**, **Rocky Linux 9 (RHEL 9)** 공식 컨테이너에서 셸 스크립트 구문·네이티브 OpenSSL ECDSA P-256 TLS 인증서 생성·평문/AES-256-CBC PBKDF2 암호화 제로키 백업 및 복호화·Solidity `0.8.28` 컴파일·TypeScript 타입체크·179항목 정적 보안 감사·단위/거버넌스/레드팀/75회 퍼징 전수 실행
+2. **라이브 4노드 Besu QBFT + HA/BFT E2E (`live-besu-e2e-linux`)**: Ubuntu 22.04 / 24.04 호스트에서 원클릭 부트스트랩(Osaka EIP-7951 네이티브 P-256 프리컴파일 + 최소 권한 컨테이너), 비루트 Linux 권한 호환성, 9/9 라이브 E2E(WS CSWSH 403, `Origin: null` 403, EIP-7951 가스 검증, Primary `validator-1` 중단 HA/BFT 장애조치 포함), Rocky 9/Kali 라이브 TLS 1.3·RPC 연동, CLI 데모, 실시간 보안 모니터·GC·백업, Rust 3종 바이너리(`rust-oauth-adapter`, `rust-security-monitor`, `rust-storage-gc`) 라이브 검증, `DEPLOY_MODE=prod` 제로 테스트 계정 제네시스 검증
 
 ---
 

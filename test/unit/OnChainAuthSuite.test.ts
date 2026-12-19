@@ -23,6 +23,7 @@ import {
   hashMfaLoginDigest,
   signSessionPopAssertion,
   signRotateOwnerConsent,
+  signPopAssertion,
 } from "../../sdk/src/eip712";
 
 const GRANT_AUTH_CODE = 1 << 0;
@@ -112,6 +113,7 @@ describe("Production 100% On-Chain Blockchain Login, Passkey (WebAuthn P-256), S
     ]);
     await identityRegistry.connect(admin).setSessionManager(await sessionManager.getAddress());
     await tokenManager.connect(admin).setIdentityRegistry(await identityRegistry.getAddress());
+    await authServer.connect(admin).setIdentityRegistry(await identityRegistry.getAddress());
 
     // Seed OAuth scopes + public client for OIDC bridge testing
     for (const s of ["openid", "profile:read", "offline_access"]) {
@@ -421,9 +423,17 @@ describe("Production 100% On-Chain Blockchain Login, Passkey (WebAuthn P-256), S
     expect(popView.active).to.equal(true);
     expect(popView.owner).to.equal(alice.address);
 
-    // Forged PoP signed by attacker fails
+    // OPT-PERF-2: Single-RPC atomic verifySessionPopAndGetOidcClaims (valid + forged sig)
+    const [sessAtomicOk, sessAtomicClaims] = await sessionManager.verifySessionPopAndGetOidcClaims(pop, popSig);
+    expect(sessAtomicOk).to.equal(true);
+    expect(sessAtomicClaims.active).to.equal(true);
+    expect(sessAtomicClaims.handle).to.equal("alice_mfa");
+
+    // Forged PoP signed by attacker fails both views
     const badPopSig = await signSessionPopAssertion(attacker, chainId, await sessionManager.getAddress(), pop);
     expect((await sessionManager.verifySessionPopView(pop, badPopSig)).active).to.equal(false);
+    const [badAtomicOk] = await sessionManager.verifySessionPopAndGetOidcClaims(pop, badPopSig);
+    expect(badAtomicOk).to.equal(false);
 
     // Consume PoP once -> replay reverts
     await sessionManager.connect(relayer).verifyAndConsumeSessionPop(pop, popSig);
@@ -592,6 +602,7 @@ describe("Production 100% On-Chain Blockchain Login, Passkey (WebAuthn P-256), S
 
   it("6. Full OIDC + OAuth 2.0 Integration Bridge & UUPS Upgradeability", async function () {
     const {
+      chainId,
       admin,
       guardian,
       alice,
@@ -639,6 +650,23 @@ describe("Production 100% On-Chain Blockchain Login, Passkey (WebAuthn P-256), S
     expect(oidc.handle).to.equal("alice_oidc");
     expect(oidc.roles).to.equal(ROLE_USER | ROLE_OPERATOR);
     expect(oidc.acr).to.equal("urn:besu:acr:aal2:oauth-dpop");
+
+    // OPT-PERF-2: Single-RPC atomic verifyOAuthPopAndGetOidcClaims (valid + forged sig)
+    const oauthPop = {
+      tokenId: accessTokenId,
+      targetResource: await sessionManager.getAddress(),
+      targetSelector: "0x12345678",
+      nonce: 42n,
+      deadline: BigInt(await time.latest()) + 300n,
+    };
+    const oauthPopSig = await signPopAssertion(connectedCnf, chainId, await tokenManager.getAddress(), oauthPop);
+    const [oauthAtomicOk, oauthAtomicClaims] = await sessionManager.verifyOAuthPopAndGetOidcClaims(oauthPop, oauthPopSig);
+    expect(oauthAtomicOk).to.equal(true);
+    expect(oauthAtomicClaims.active).to.equal(true);
+    expect(oauthAtomicClaims.handle).to.equal("alice_oidc");
+    const forgedOauthPopSig = await signPopAssertion(attacker, chainId, await tokenManager.getAddress(), oauthPop);
+    const [forgedOauthOk] = await sessionManager.verifyOAuthPopAndGetOidcClaims(oauthPop, forgedOauthPopSig);
+    expect(forgedOauthOk).to.equal(false);
 
     // Live Kill-Switch 1 (AUTH-SEC-3 & AUTH-SEC-8): Freezing user account immediately kills BOTH OIDC UserInfo AND OAuthTokenManager!
     await identityRegistry.connect(guardian).setAccountFrozen(identityId, true);
@@ -813,21 +841,37 @@ describe("Production 100% On-Chain Blockchain Login, Passkey (WebAuthn P-256), S
     expect((await tokenManager.introspect(bobAt)).active).to.equal(false);
     expect((await sessionManager.getOidcClaimsForOAuthToken(bobAt)).active).to.equal(false);
 
-    // AUTH-SEC-8: Frozen account cannot mint NEW OAuth tokens
-    await identityRegistry.connect(guardian).setAccountFrozen(aliceId, true);
-    const verF = crypto.randomBytes(48).toString("base64url");
-    const chalF = "0x" + crypto.createHash("sha256").update(verF).digest("hex");
-    const aTxF = await authServer.connect(newOwner).authorize({
+    // AUTH-SEC-8 + CONTRACT-SEC-1:
+    // 1) An auth code issued BEFORE freeze MUST STILL be blocked at exchangeAuthorizationCode() (TokenManager defense-in-depth)
+    // 2) Once frozen, NEW authorize() consent calls MUST fail fast immediately (zero orphan authCode storage!)
+    const verPre = crypto.randomBytes(48).toString("base64url");
+    const chalPre = "0x" + crypto.createHash("sha256").update(verPre).digest("hex");
+    const aTxPre = await authServer.connect(newOwner).authorize({
       clientId: pubClientId,
       cnfKey: cnf.address,
       redirectUri: "https://sso.local/cb",
-      codeChallenge: chalF,
+      codeChallenge: chalPre,
       scopeIds: [openidId],
-      stateHash: ethers.keccak256(ethers.toUtf8Bytes("frozen-state")),
+      stateHash: ethers.keccak256(ethers.toUtf8Bytes("pre-freeze-state")),
     });
-    const codeF = parseEventArgs(await aTxF.wait(), authServer, "AuthorizationCodeIssued").authCodeId;
+    const codePre = parseEventArgs(await aTxPre.wait(), authServer, "AuthorizationCodeIssued").authCodeId;
+
+    await identityRegistry.connect(guardian).setAccountFrozen(aliceId, true);
     await expect(
-      authServer.connect(cnf.connect(ethers.provider)).exchangeAuthorizationCode(codeF, verF, "https://sso.local/cb")
+      authServer.connect(cnf.connect(ethers.provider)).exchangeAuthorizationCode(codePre, verPre, "https://sso.local/cb")
+    ).to.be.reverted;
+
+    const verF = crypto.randomBytes(48).toString("base64url");
+    const chalF = "0x" + crypto.createHash("sha256").update(verF).digest("hex");
+    await expect(
+      authServer.connect(newOwner).authorize({
+        clientId: pubClientId,
+        cnfKey: cnf.address,
+        redirectUri: "https://sso.local/cb",
+        codeChallenge: chalF,
+        scopeIds: [openidId],
+        stateHash: ethers.keccak256(ethers.toUtf8Bytes("frozen-state")),
+      })
     ).to.be.reverted;
 
     // AUTH-SEC-9: Recovery request expires after executeAfter + 7 days

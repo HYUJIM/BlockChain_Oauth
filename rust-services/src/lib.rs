@@ -1,12 +1,17 @@
 use alloy_primitives::{keccak256, Address, Bytes, FixedBytes, B256, U256};
 use alloy_sol_types::sol;
+use dashmap::DashMap;
+use futures_util::{SinkExt, StreamExt};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
+use tokio_tungstenite::tungstenite::Message;
 
 sol! {
     struct ServerMetadata {
@@ -24,6 +29,34 @@ sol! {
         uint64 deviceCodeTtl;
         uint64 devicePollInterval;
         bytes32 eip712DomainSeparator;
+    }
+
+    struct AuthorizationCodeView {
+        bytes32 authCodeId;
+        bytes32 clientId;
+        address subject;
+        address cnfKey;
+        bytes32 redirectUriHash;
+        bytes32 codeChallenge;
+        bytes32 stateHash;
+        bytes32[] scopeIds;
+        uint64 issuedAt;
+        uint64 expiresAt;
+        bool used;
+        bool issueRefreshToken;
+    }
+
+    struct DeviceAuthView {
+        bytes32 deviceCode;
+        bytes32 userCodeHash;
+        bytes32 clientId;
+        address cnfKey;
+        address subject;
+        bytes32[] scopeIds;
+        uint64 issuedAt;
+        uint64 expiresAt;
+        uint64 lastPolledAt;
+        uint8 status;
     }
 
     struct IntrospectionResult {
@@ -56,6 +89,21 @@ sol! {
         uint64 deadline;
     }
 
+    struct SessionView {
+        bytes32 sessionId;
+        bytes32 identityId;
+        address owner;
+        address sessionKey;
+        bytes32 domainHash;
+        bytes32 deviceLabelHash;
+        uint64 issuedAt;
+        uint64 expiresAt;
+        uint64 epoch;
+        uint8 authMethod;
+        bool revoked;
+        bool active;
+    }
+
     struct OidcClaims {
         bool active;
         bytes32 identityId;
@@ -74,15 +122,22 @@ sol! {
     interface IOAuthAuthorizationServerView {
         function getServerMetadata() external view returns (ServerMetadata memory);
         function paused() external view returns (bool);
+        function getAuthorizationCode(bytes32 authCodeId) external view returns (AuthorizationCodeView memory);
+        function getDeviceAuthorization(bytes32 deviceCode) external view returns (DeviceAuthView memory);
+        function pruneExpiredAuthCodes(bytes32[] calldata authCodeIds) external returns (uint256 prunedCount);
+        function pruneExpiredDeviceCodes(bytes32[] calldata deviceCodeIds) external returns (uint256 prunedCount);
+        function pruneExpiredDeviceCommits(bytes32[] calldata commitments) external returns (uint256 prunedCount);
     }
 
     interface IOAuthTokenManagerView {
         function introspect(bytes32 tokenId) external view returns (IntrospectionResult memory);
+        function isFamilyRevoked(bytes32 familyId) external view returns (bool);
         function verifyPopView(
             PopAssertion calldata pop,
             bytes32 requiredScopeId,
             bytes calldata signature
         ) external view returns (bool active, address subject, bytes32 clientId);
+        function pruneExpiredTokens(bytes32[] calldata tokenIds) external returns (uint256 prunedCount);
     }
 
     interface IOnChainSessionManagerView {
@@ -107,6 +162,17 @@ sol! {
             bytes32 expectedDomainHash
         ) external view returns (OidcClaims memory);
         function getOidcClaimsForOAuthToken(bytes32 accessTokenId) external view returns (OidcClaims memory);
+        function verifyOAuthPopAndGetOidcClaims(
+            PopAssertion calldata pop,
+            bytes calldata signature
+        ) external view returns (bool popValid, OidcClaims memory claims);
+        function verifySessionPopAndGetOidcClaims(
+            SessionPopAssertion calldata pop,
+            bytes calldata signature
+        ) external view returns (bool popValid, OidcClaims memory claims);
+        function getSession(bytes32 sessionId) external view returns (SessionView memory);
+        function getSessionEpoch(bytes32 identityId) external view returns (uint64);
+        function pruneExpiredSessions(bytes32[] calldata sessionIds) external returns (uint256 pruned);
     }
 }
 
@@ -124,6 +190,8 @@ pub struct DeploymentManifest {
 pub struct NetworkManifest {
     pub chain_id: u64,
     pub rpc_url: String,
+    #[serde(default)]
+    pub ws_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -167,6 +235,22 @@ pub fn load_manifest() -> Result<DeploymentManifest, String> {
     let raw = std::fs::read_to_string(&manifest_path)
         .map_err(|e| format!("Failed to read manifest at {}: {e}", manifest_path.display()))?;
     serde_json::from_str(&raw).map_err(|e| format!("Failed to parse manifest JSON: {e}"))
+}
+
+/// Resolve multi-validator RPC pool from `BESU_RPC_URLS` (comma-separated) or fallback to `BESU_RPC_URL` / manifest.
+pub fn resolve_rpc_urls(default_url: &str) -> Vec<String> {
+    if let Ok(raw) = std::env::var("BESU_RPC_URLS") {
+        let urls: Vec<String> = raw
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !urls.is_empty() {
+            return urls;
+        }
+    }
+    let single = std::env::var("BESU_RPC_URL").unwrap_or_else(|_| default_url.to_string());
+    vec![single]
 }
 
 pub fn parse_address(s: &str) -> Result<Address, String> {
@@ -228,7 +312,8 @@ pub fn format_did(chain_id: u64, owner: Address) -> String {
 #[derive(Debug, Clone)]
 pub struct RpcClient {
     http: Client,
-    rpc_url: String,
+    rpc_urls: Arc<Vec<String>>,
+    rr_cursor: Arc<AtomicUsize>,
     batch_tx: mpsc::Sender<BatchCallItem>,
 }
 
@@ -257,6 +342,13 @@ pub struct RpcLog {
 
 impl RpcClient {
     pub fn new(rpc_url: String) -> Result<Self, String> {
+        Self::new_pool(vec![rpc_url])
+    }
+
+    pub fn new_pool(rpc_urls: Vec<String>) -> Result<Self, String> {
+        if rpc_urls.is_empty() {
+            return Err("At least one RPC URL is required".to_string());
+        }
         let http = Client::builder()
             .pool_max_idle_per_host(64)
             .pool_idle_timeout(Duration::from_secs(60))
@@ -265,13 +357,15 @@ impl RpcClient {
             .build()
             .map_err(|e| format!("Failed to build HTTP pool: {e}"))?;
 
+        let rpc_urls = Arc::new(rpc_urls);
+        let rr_cursor = Arc::new(AtomicUsize::new(0));
         let (batch_tx, mut batch_rx) = mpsc::channel::<BatchCallItem>(2048);
         let bg_http = http.clone();
-        let bg_url = rpc_url.clone();
+        let bg_urls = Arc::clone(&rpc_urls);
+        let bg_cursor = Arc::clone(&rr_cursor);
 
-        // High-throughput JSON-RPC micro-batcher: coalesces concurrent `eth_call`s into
-        // single JSON-RPC batch arrays (<= 64 calls, 2ms flush window) so Nginx per-IP
-        // rate limits are never tripped even under heavy uncached concurrency!
+        // High-throughput JSON-RPC micro-batcher with multi-validator round-robin & automatic failover:
+        // coalesces concurrent `eth_call`s into JSON-RPC batch arrays (<= 64 calls, 2ms flush window).
         tokio::spawn(async move {
             const MAX_BATCH: usize = 64;
             while let Some(first) = batch_rx.recv().await {
@@ -293,18 +387,28 @@ impl RpcClient {
                     }
                 }
                 let http_c = bg_http.clone();
-                let url_c = bg_url.clone();
+                let urls_c = Arc::clone(&bg_urls);
+                let cur_c = Arc::clone(&bg_cursor);
                 tokio::spawn(async move {
-                    dispatch_eth_call_batch(&http_c, &url_c, batch).await;
+                    dispatch_eth_call_batch(&http_c, &urls_c, &cur_c, batch).await;
                 });
             }
         });
 
-        Ok(Self { http, rpc_url, batch_tx })
+        Ok(Self {
+            http,
+            rpc_urls,
+            rr_cursor,
+            batch_tx,
+        })
     }
 
     pub fn url(&self) -> &str {
-        &self.rpc_url
+        &self.rpc_urls[0]
+    }
+
+    pub fn endpoint_count(&self) -> usize {
+        self.rpc_urls.len()
     }
 
     pub async fn call_rpc(&self, method: &str, params: Value) -> Result<Value, String> {
@@ -314,25 +418,34 @@ impl RpcClient {
             "method": method,
             "params": params,
         });
-        let resp = self
-            .http
-            .post(&self.rpc_url)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| format!("RPC transport error ({method}): {e}"))?;
-        if !resp.status().is_success() {
-            return Err(format!("RPC HTTP {} for {method}", resp.status()));
+        let total = self.rpc_urls.len();
+        let start = self.rr_cursor.fetch_add(1, Ordering::Relaxed) % total;
+        let mut last_err = String::new();
+
+        for attempt in 0..total {
+            let url = &self.rpc_urls[(start + attempt) % total];
+            match self.http.post(url).json(&body).send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    let env: RpcEnvelope = resp
+                        .json()
+                        .await
+                        .map_err(|e| format!("RPC decode error ({method}): {e}"))?;
+                    if let Some(err) = env.error {
+                        return Err(format!("RPC error ({method}): {err}"));
+                    }
+                    return env
+                        .result
+                        .ok_or_else(|| format!("Missing RPC result for {method}"));
+                }
+                Ok(resp) => {
+                    last_err = format!("RPC HTTP {} for {method} ({url})", resp.status());
+                }
+                Err(e) => {
+                    last_err = format!("RPC transport error ({method} @ {url}): {e}");
+                }
+            }
         }
-        let env: RpcEnvelope = resp
-            .json()
-            .await
-            .map_err(|e| format!("RPC decode error ({method}): {e}"))?;
-        if let Some(err) = env.error {
-            return Err(format!("RPC error ({method}): {err}"));
-        }
-        env.result
-            .ok_or_else(|| format!("Missing RPC result for {method}"))
+        Err(last_err)
     }
 
     pub async fn eth_call(&self, to: Address, calldata: &[u8]) -> Result<Vec<u8>, String> {
@@ -355,6 +468,15 @@ impl RpcClient {
         parse_hex_u64(v.as_str().unwrap_or("0x0"))
     }
 
+    pub async fn block_number_and_timestamp(&self) -> Result<(u64, u64), String> {
+        let v = self
+            .call_rpc("eth_getBlockByNumber", json!(["latest", false]))
+            .await?;
+        let num = parse_hex_u64(v.get("number").and_then(|x| x.as_str()).unwrap_or("0x0"))?;
+        let ts = parse_hex_u64(v.get("timestamp").and_then(|x| x.as_str()).unwrap_or("0x0"))?;
+        Ok((num, ts))
+    }
+
     pub async fn chain_id(&self) -> Result<u64, String> {
         let v = self.call_rpc("eth_chainId", json!([])).await?;
         parse_hex_u64(v.as_str().unwrap_or("0x0"))
@@ -370,6 +492,39 @@ impl RpcClient {
             .call_rpc("qbft_getValidatorsByBlockNumber", json!(["latest"]))
             .await?;
         serde_json::from_value(v).map_err(|e| format!("Invalid validators array: {e}"))
+    }
+
+    pub async fn get_transaction_count(&self, addr: Address) -> Result<u64, String> {
+        let v = self
+            .call_rpc("eth_getTransactionCount", json!([format!("{addr:?}"), "pending"]))
+            .await?;
+        parse_hex_u64(v.as_str().unwrap_or("0x0"))
+    }
+
+    pub async fn send_raw_transaction(&self, raw_tx: &[u8]) -> Result<String, String> {
+        let hex_tx = format!("0x{}", hex::encode(raw_tx));
+        let v = self.call_rpc("eth_sendRawTransaction", json!([hex_tx])).await?;
+        v.as_str()
+            .map(|s| s.to_string())
+            .ok_or_else(|| "Missing tx hash from eth_sendRawTransaction".to_string())
+    }
+
+    pub async fn wait_for_receipt(&self, tx_hash: &str, timeout: Duration) -> Result<Value, String> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let v = self
+                .call_rpc("eth_getTransactionReceipt", json!([tx_hash]))
+                .await;
+            if let Ok(receipt) = v {
+                if !receipt.is_null() {
+                    return Ok(receipt);
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(format!("Timed out waiting for tx receipt {tx_hash}"));
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
     }
 
     /// Chunked eth_getLogs (<= 2000 blocks per RPC call) to respect Besu's 5000-block limit at any height.
@@ -404,6 +559,105 @@ impl RpcClient {
         }
         Ok(out)
     }
+
+    /// Chunked single-contract, single-topic0 eth_getLogs for fast storage GC sweeps.
+    pub async fn get_logs_filtered_chunked(
+        &self,
+        address: &str,
+        topic0: &str,
+        from_block: u64,
+        to_block: u64,
+        chunk_size: u64,
+    ) -> Result<Vec<RpcLog>, String> {
+        let mut out = Vec::new();
+        let mut start = from_block;
+        while start <= to_block {
+            let end = std::cmp::min(start + chunk_size - 1, to_block);
+            let res = self
+                .call_rpc(
+                    "eth_getLogs",
+                    json!([{
+                        "address": address,
+                        "topics": [topic0],
+                        "fromBlock": format!("0x{start:x}"),
+                        "toBlock": format!("0x{end:x}")
+                    }]),
+                )
+                .await?;
+            let mut batch: Vec<RpcLog> = serde_json::from_value(res)
+                .map_err(|e| format!("Invalid filtered eth_getLogs response: {e}"))?;
+            out.append(&mut batch);
+            if end == to_block {
+                break;
+            }
+            start = end + 1;
+        }
+        Ok(out)
+    }
+}
+
+/// OPT-PERF-3: Push-based WebSocket `eth_subscribe("newHeads")` watcher.
+/// Clears block-tagged cache instantaneously (~1-2ms after QBFT block finality) with automatic reconnect.
+pub fn spawn_ws_new_heads_watcher(
+    ws_url: String,
+    current_block: Arc<AtomicU64>,
+    block_cache: Arc<DashMap<String, Arc<String>>>,
+    ws_heads_total: Arc<AtomicU64>,
+) {
+    tokio::spawn(async move {
+        let mut backoff_secs = 1u64;
+        loop {
+            match tokio_tungstenite::connect_async(&ws_url).await {
+                Ok((ws_stream, _)) => {
+                    backoff_secs = 1;
+                    let (mut write, mut read) = ws_stream.split();
+                    let sub_msg = json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "eth_subscribe",
+                        "params": ["newHeads"]
+                    })
+                    .to_string();
+                    if write.send(Message::Text(sub_msg.into())).await.is_err() {
+                        tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                        continue;
+                    }
+                    while let Some(frame) = read.next().await {
+                        match frame {
+                            Ok(Message::Text(text)) => {
+                                if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                                    if v.get("method").and_then(|m| m.as_str()) == Some("eth_subscription") {
+                                        if let Some(num_hex) = v
+                                            .pointer("/params/result/number")
+                                            .and_then(|n| n.as_str())
+                                        {
+                                            if let Ok(blk) = parse_hex_u64(num_hex) {
+                                                let prev = current_block.swap(blk, Ordering::Relaxed);
+                                                if blk > prev {
+                                                    block_cache.clear();
+                                                }
+                                                ws_heads_total.fetch_add(1, Ordering::Relaxed);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(Message::Ping(payload)) => {
+                                let _ = write.send(Message::Pong(payload)).await;
+                            }
+                            Ok(Message::Close(_)) | Err(_) => break,
+                            _ => {}
+                        }
+                    }
+                }
+                Err(_) => {
+                    // Fail silently and retry with capped exponential backoff; HTTP fallback poll remains active
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+            backoff_secs = std::cmp::min(backoff_secs * 2, 10);
+        }
+    });
 }
 
 pub fn parse_hex_u64(s: &str) -> Result<u64, String> {
@@ -411,7 +665,15 @@ pub fn parse_hex_u64(s: &str) -> Result<u64, String> {
     u64::from_str_radix(stripped, 16).map_err(|e| format!("Invalid hex u64 '{s}': {e}"))
 }
 
-async fn dispatch_eth_call_batch(http: &Client, rpc_url: &str, batch: Vec<BatchCallItem>) {
+async fn dispatch_eth_call_batch(
+    http: &Client,
+    rpc_urls: &[String],
+    rr_cursor: &AtomicUsize,
+    batch: Vec<BatchCallItem>,
+) {
+    let total = rpc_urls.len();
+    let start = rr_cursor.fetch_add(1, Ordering::Relaxed) % total;
+
     if batch.len() == 1 {
         let item = batch.into_iter().next().unwrap();
         let body = json!({
@@ -420,15 +682,23 @@ async fn dispatch_eth_call_batch(http: &Client, rpc_url: &str, batch: Vec<BatchC
             "method": "eth_call",
             "params": [{ "to": item.to_hex, "data": item.data_hex }, "latest"]
         });
-        let res = match http.post(rpc_url).json(&body).send().await {
-            Ok(resp) if resp.status().is_success() => match resp.json::<RpcEnvelope>().await {
-                Ok(env) => decode_eth_call_envelope(env),
-                Err(e) => Err(format!("RPC decode error: {e}")),
-            },
-            Ok(resp) => Err(format!("RPC HTTP {}", resp.status())),
-            Err(e) => Err(format!("RPC transport error: {e}")),
-        };
-        let _ = item.reply.send(res);
+        let mut last_err = String::new();
+        for attempt in 0..total {
+            let url = &rpc_urls[(start + attempt) % total];
+            match http.post(url).json(&body).send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    let res = match resp.json::<RpcEnvelope>().await {
+                        Ok(env) => decode_eth_call_envelope(env),
+                        Err(e) => Err(format!("RPC decode error: {e}")),
+                    };
+                    let _ = item.reply.send(res);
+                    return;
+                }
+                Ok(resp) => last_err = format!("RPC HTTP {} ({url})", resp.status()),
+                Err(e) => last_err = format!("RPC transport error ({url}): {e}"),
+            }
+        }
+        let _ = item.reply.send(Err(last_err));
         return;
     }
 
@@ -445,14 +715,25 @@ async fn dispatch_eth_call_batch(http: &Client, rpc_url: &str, batch: Vec<BatchC
         })
         .collect();
 
-    let envelopes: Result<Vec<RpcEnvelope>, String> = match http.post(rpc_url).json(&payload).send().await {
-        Ok(resp) if resp.status().is_success() => resp
-            .json::<Vec<RpcEnvelope>>()
-            .await
-            .map_err(|e| format!("RPC batch decode error: {e}")),
-        Ok(resp) => Err(format!("RPC batch HTTP {}", resp.status())),
-        Err(e) => Err(format!("RPC batch transport error: {e}")),
-    };
+    let mut envelopes: Result<Vec<RpcEnvelope>, String> = Err("No RPC endpoints configured".to_string());
+    for attempt in 0..total {
+        let url = &rpc_urls[(start + attempt) % total];
+        match http.post(url).json(&payload).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                envelopes = resp
+                    .json::<Vec<RpcEnvelope>>()
+                    .await
+                    .map_err(|e| format!("RPC batch decode error: {e}"));
+                break;
+            }
+            Ok(resp) => {
+                envelopes = Err(format!("RPC batch HTTP {} ({url})", resp.status()));
+            }
+            Err(e) => {
+                envelopes = Err(format!("RPC batch transport error ({url}): {e}"));
+            }
+        }
+    }
 
     match envelopes {
         Ok(list) => {

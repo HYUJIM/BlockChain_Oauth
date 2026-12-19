@@ -18,6 +18,7 @@
     "rust:build": "cargo build --release --manifest-path rust-services/Cargo.toml",
     "rust:adapter": "rust-services/target/release/rust-oauth-adapter",
     "rust:monitor": "rust-services/target/release/rust-security-monitor",
+    "rust:gc": "rust-services/target/release/rust-storage-gc",
     "bench:adapter": "node ./scripts/benchmark-adapter.mjs",
     "ops:tls": "bash ./scripts/gen-tls-certs.sh",
     "ops:monitor": "tsx ops/security-monitor.ts",

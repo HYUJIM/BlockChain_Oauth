@@ -89,6 +89,19 @@
           <h2>100% On-Chain Login: DID + WebAuthn Passkey (P-256) + MFA (AAL3) + OIDC SSO</h2>
           <p class="panel-desc">중앙 비밀번호 DB 없이 온체인 DID·브라우저 Web Crypto P-256 Passkey·EIP-712 도메인 바인딩 로그인·다중 기기 세션·O(1) 전체 로그아웃·OIDC Claims를 직접 실행합니다.</p>
           <form id="form-auth-register" aria-labelledby="tab-btn-auth">
+            <fieldset>
+              <legend>Passkey 서명 백엔드 (WebAuthn P-256 · EIP-7951 네이티브 가속)</legend>
+              <div class="check-grid">
+                <div class="check-item">
+                  <input type="radio" id="auth-pk-webcrypto" name="authPasskeyMode" value="webcrypto-ram" checked>
+                  <label for="auth-pk-webcrypto">Web Crypto P-256 (RAM 전용 · 모든 브라우저/자동화 호환)</label>
+                </div>
+                <div class="check-item">
+                  <input type="radio" id="auth-pk-fido2" name="authPasskeyMode" value="fido2-hardware">
+                  <label for="auth-pk-fido2">하드웨어 FIDO2 Passkey (navigator.credentials · TouchID / FaceID / YubiKey)</label>
+                </div>
+              </div>
+            </fieldset>
             <div class="field">
               <label for="auth-handle">온체인 핸들 (a-z, 0-9, ., -, _ · 3~32자)</label>
               <input type="text" id="auth-handle" name="handle" class="mono" value="besu_user" autocorrect="off" autocapitalize="none" spellcheck="false" required>

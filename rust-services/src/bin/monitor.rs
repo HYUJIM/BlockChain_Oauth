@@ -7,10 +7,11 @@ use axum::{
     Router,
 };
 use blockchain_oauth_rust_services::{
-    keccak256_str, load_manifest, parse_address, parse_hex_u64, IOAuthAuthorizationServerView,
-    RpcClient,
+    keccak256_str, load_manifest, parse_address, parse_hex_u64, resolve_rpc_urls,
+    IOAuthAuthorizationServerView, RpcClient,
 };
-use serde_json::json;
+use reqwest::Client;
+use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -33,6 +34,7 @@ struct MonitorMetrics {
     auth_recoveries: AtomicU64,
     auth_frozen: AtomicU64,
     alerts_emitted: AtomicU64,
+    webhooks_dispatched: AtomicU64,
 }
 
 impl MonitorMetrics {
@@ -50,6 +52,7 @@ impl MonitorMetrics {
             auth_recoveries: AtomicU64::new(0),
             auth_frozen: AtomicU64::new(0),
             alerts_emitted: AtomicU64::new(0),
+            webhooks_dispatched: AtomicU64::new(0),
         }
     }
 
@@ -90,7 +93,10 @@ impl MonitorMetrics {
              oauth_auth_frozen_alerts_total {}\n\
              # HELP oauth_security_alerts_total Total security alerts emitted\n\
              # TYPE oauth_security_alerts_total counter\n\
-             oauth_security_alerts_total {}\n",
+             oauth_security_alerts_total {}\n\
+             # HELP oauth_alert_webhooks_dispatched_total Total SIEM/Slack webhook alerts dispatched\n\
+             # TYPE oauth_alert_webhooks_dispatched_total counter\n\
+             oauth_alert_webhooks_dispatched_total {}\n",
             self.block_height.load(Ordering::Relaxed),
             self.peer_count.load(Ordering::Relaxed),
             self.validator_count.load(Ordering::Relaxed),
@@ -103,6 +109,7 @@ impl MonitorMetrics {
             self.auth_recoveries.load(Ordering::Relaxed),
             self.auth_frozen.load(Ordering::Relaxed),
             self.alerts_emitted.load(Ordering::Relaxed),
+            self.webhooks_dispatched.load(Ordering::Relaxed),
         )
     }
 }
@@ -127,6 +134,24 @@ fn append_ndjson(log_path: &PathBuf, line: &str) {
     }
 }
 
+fn dispatch_webhook(http: &Client, webhook_url: &str, payload: Value, metrics: Arc<MonitorMetrics>) {
+    let client = http.clone();
+    let url = webhook_url.to_string();
+    tokio::spawn(async move {
+        match client.post(&url).json(&payload).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                metrics.webhooks_dispatched.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(resp) => {
+                eprintln!("[rust-security-monitor] Webhook HTTP {} for {}", resp.status(), url);
+            }
+            Err(e) => {
+                eprintln!("[rust-security-monitor] Webhook delivery failed: {e}");
+            }
+        }
+    });
+}
+
 async fn handle_metrics(State(metrics): State<Arc<MonitorMetrics>>) -> Response {
     let mut res = (StatusCode::OK, metrics.render_prometheus()).into_response();
     res.headers_mut().insert(
@@ -140,9 +165,17 @@ async fn handle_metrics(State(metrics): State<Arc<MonitorMetrics>>) -> Response 
 async fn main() {
     let once_mode = std::env::args().any(|a| a == "--once");
     let manifest = load_manifest().expect("Failed to load deployment manifest");
-    let rpc_url = std::env::var("BESU_RPC_URL").unwrap_or_else(|_| manifest.network.rpc_url.clone());
-    let rpc = RpcClient::new(rpc_url).expect("Failed to init RPC client");
+    let rpc_urls = resolve_rpc_urls(&manifest.network.rpc_url);
+    let rpc = RpcClient::new_pool(rpc_urls).expect("Failed to init RPC client");
     let auth_server_addr = parse_address(&manifest.contracts.OAuthAuthorizationServer).expect("authServer addr");
+    let webhook_url = std::env::var("ALERT_WEBHOOK_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let webhook_http = Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .expect("Failed to init webhook HTTP client");
 
     let watched_addresses = vec![
         manifest.contracts.OAuthTokenManager.clone(),
@@ -185,13 +218,17 @@ async fn main() {
                 metrics: &Arc<MonitorMetrics>,
                 watched_addresses: &[String],
                 sig_map: &HashMap<String, (&'static str, &'static str)>,
-                log_path: &PathBuf| {
+                log_path: &PathBuf,
+                webhook_url: &Option<String>,
+                webhook_http: &Client| {
         let from_start = last_block.map(|b| b + 1).unwrap_or(0);
         let rpc = rpc.clone();
         let metrics = Arc::clone(metrics);
         let addrs = watched_addresses.to_vec();
         let sig_map = sig_map.clone();
         let log_path = log_path.clone();
+        let webhook_url = webhook_url.clone();
+        let webhook_http = webhook_http.clone();
         async move {
             let (blk, peers, vals) = tokio::join!(
                 rpc.block_number(),
@@ -247,6 +284,9 @@ async fn main() {
                     let line = entry.to_string();
                     append_ndjson(&log_path, &line);
                     println!("[rust-security-monitor] [{severity}] {ev_name} (block #{blk_num}) tx={}", log.transaction_hash);
+                    if let Some(ref url) = webhook_url {
+                        dispatch_webhook(&webhook_http, url, entry, Arc::clone(&metrics));
+                    }
                 }
             }
 
@@ -254,7 +294,18 @@ async fn main() {
         }
     };
 
-    match scan(&mut last_block, &rpc, &metrics, &watched_addresses, &sig_map, &log_path).await {
+    match scan(
+        &mut last_block,
+        &rpc,
+        &metrics,
+        &watched_addresses,
+        &sig_map,
+        &log_path,
+        &webhook_url,
+        &webhook_http,
+    )
+    .await
+    {
         Ok(b) => last_block = Some(b),
         Err(e) => {
             eprintln!("[rust-security-monitor] Scan error: {e}");
@@ -263,6 +314,10 @@ async fn main() {
     }
 
     if once_mode {
+        // Give any in-flight async webhook tasks a brief moment to complete in --once mode
+        if webhook_url.is_some() {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
         println!("[rust-security-monitor] --once scan complete. Prometheus metrics snapshot:\n");
         println!("{}", metrics.render_prometheus());
         return;
@@ -283,7 +338,18 @@ async fn main() {
         let mut ticker = tokio::time::interval(Duration::from_millis(poll_ms));
         loop {
             ticker.tick().await;
-            if let Ok(b) = scan(&mut last_block, &rpc, &bg_metrics, &watched_addresses, &sig_map, &log_path).await {
+            if let Ok(b) = scan(
+                &mut last_block,
+                &rpc,
+                &bg_metrics,
+                &watched_addresses,
+                &sig_map,
+                &log_path,
+                &webhook_url,
+                &webhook_http,
+            )
+            .await
+            {
                 last_block = Some(b);
             }
         }
@@ -293,7 +359,14 @@ async fn main() {
         .route("/metrics", get(handle_metrics))
         .with_state(metrics);
     let addr: SocketAddr = format!("{host}:{port}").parse().expect("Invalid monitor listen addr");
-    println!("[rust-security-monitor] Listening on http://{addr}/metrics (poll={poll_ms}ms)");
+    println!(
+        "[rust-security-monitor] Listening on http://{addr}/metrics (poll={poll_ms}ms, webhook={})",
+        if std::env::var("ALERT_WEBHOOK_URL").ok().filter(|s| !s.trim().is_empty()).is_some() {
+            "enabled"
+        } else {
+            "off"
+        }
+    );
     let listener = tokio::net::TcpListener::bind(addr).await.expect("Failed to bind monitor port");
     axum::serve(listener, app).await.expect("Monitor server error");
 }

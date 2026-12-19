@@ -57,7 +57,134 @@
     const credentialId = bytesToBase64Url(credBytes);
     const credentialIdHash = ethers.keccak256(ethers.toUtf8Bytes(credentialId));
     const rpIdHash = ethers.sha256(ethers.toUtf8Bytes(rpId));
-    return { credentialId, credentialIdHash, rpId, rpIdHash, qx, qy, privateKey: kp.privateKey };
+    return { mode: "webcrypto-ram", credentialId, credentialIdHash, rpId, rpIdHash, qx, qy, privateKey: kp.privateKey };
+  }
+
+  function extractP256PublicKeyFromSpki(spkiBytes) {
+    if (!spkiBytes || spkiBytes.length < 65 || spkiBytes[spkiBytes.length - 65] !== 0x04) {
+      throw new Error("FIDO2 authenticator가 비압축 P-256 SPKI 공개키(0x04 || X || Y)를 반환하지 않았습니다.");
+    }
+    const qx = ethers.hexlify(spkiBytes.slice(spkiBytes.length - 64, spkiBytes.length - 32));
+    const qy = ethers.hexlify(spkiBytes.slice(spkiBytes.length - 32));
+    return { qx, qy };
+  }
+
+  function parseAsn1DerEcdsaSignature(der) {
+    if (!der || der.length < 8 || der[0] !== 0x30) {
+      throw new Error("유효하지 않은 ASN.1 DER WebAuthn 서명 형식입니다.");
+    }
+    let offset = 1;
+    let seqLen = der[offset++];
+    if (seqLen & 0x80) {
+      const lenBytes = seqLen & 0x7f;
+      seqLen = 0;
+      for (let i = 0; i < lenBytes; i++) seqLen = (seqLen << 8) | der[offset++];
+    }
+    if (der[offset++] !== 0x02) throw new Error("DER INTEGER(r) 태그 누락");
+    const rLen = der[offset++];
+    let rSlice = der.slice(offset, offset + rLen);
+    offset += rLen;
+    if (rSlice.length > 32 && rSlice[0] === 0x00) rSlice = rSlice.slice(rSlice.length - 32);
+
+    if (der[offset++] !== 0x02) throw new Error("DER INTEGER(s) 태그 누락");
+    const sLen = der[offset++];
+    let sSlice = der.slice(offset, offset + sLen);
+    if (sSlice.length > 32 && sSlice[0] === 0x00) sSlice = sSlice.slice(sSlice.length - 32);
+
+    const rBig = BigInt(ethers.hexlify(rSlice));
+    let sBig = BigInt(ethers.hexlify(sSlice));
+    if (sBig > P256_HALF_N) sBig = P256_N - sBig;
+    return {
+      r: "0x" + rBig.toString(16).padStart(64, "0"),
+      s: "0x" + sBig.toString(16).padStart(64, "0"),
+    };
+  }
+
+  async function createHardwareFido2Passkey(rpId, handle) {
+    if (!window.PublicKeyCredential || !navigator.credentials || typeof navigator.credentials.create !== "function") {
+      throw new Error("이 브라우저는 WebAuthn FIDO2 (navigator.credentials)를 지원하지 않습니다.");
+    }
+    if (/^\d+\.\d+\.\d+\.\d+$/.test(rpId)) {
+      throw new Error("하드웨어 FIDO2 Passkey는 IP(127.0.0.1) 대신 https://localhost:8443/dashboard/ 도메인에서 실행해야 합니다.");
+    }
+    const challenge = new Uint8Array(32);
+    const userId = new Uint8Array(16);
+    crypto.getRandomValues(challenge);
+    crypto.getRandomValues(userId);
+    const cred = await navigator.credentials.create({
+      publicKey: {
+        challenge,
+        rp: { name: "Besu On-Chain OIDC", id: rpId },
+        user: { id: userId, name: handle || "besu-user", displayName: handle || "besu-user" },
+        pubKeyCredParams: [{ type: "public-key", alg: -7 }],
+        authenticatorSelection: { userVerification: "required", residentKey: "preferred" },
+        timeout: 60000,
+        attestation: "none",
+      },
+    });
+    if (!cred || !cred.response || typeof cred.response.getPublicKey !== "function") {
+      throw new Error("FIDO2 Passkey 생성이 취소되었거나 getPublicKey()를 지원하지 않는 브라우저입니다.");
+    }
+    const rawId = new Uint8Array(cred.rawId);
+    const credentialId = bytesToBase64Url(rawId);
+    const credentialIdHash = ethers.keccak256(ethers.toUtf8Bytes(credentialId));
+    const rpIdHash = ethers.sha256(ethers.toUtf8Bytes(rpId));
+    const { qx, qy } = extractP256PublicKeyFromSpki(new Uint8Array(cred.response.getPublicKey()));
+    return { mode: "fido2-hardware", credentialId, rawId, credentialIdHash, rpId, rpIdHash, qx, qy };
+  }
+
+  async function buildHardwareFido2Assertion(passkey, challengeHex) {
+    if (!navigator.credentials || typeof navigator.credentials.get !== "function") {
+      throw new Error("WebAuthn navigator.credentials.get을 사용할 수 없습니다.");
+    }
+    const challengeBytes = ethers.getBytes(challengeHex);
+    const assertion = await navigator.credentials.get({
+      publicKey: {
+        challenge: challengeBytes,
+        rpId: passkey.rpId,
+        allowCredentials: [{ type: "public-key", id: passkey.rawId }],
+        userVerification: "required",
+        timeout: 60000,
+      },
+    });
+    if (!assertion || !assertion.response) {
+      throw new Error("하드웨어 FIDO2 Passkey 생체 인증이 취소되었습니다.");
+    }
+    const clientDataJSON = new TextDecoder().decode(new Uint8Array(assertion.response.clientDataJSON));
+    const challengeB64Url = bytesToBase64Url(challengeBytes);
+    const typeIndex = clientDataJSON.indexOf('"type":"webauthn.get"');
+    const challengeIndex = clientDataJSON.indexOf(`"challenge":"${challengeB64Url}"`);
+    if (typeIndex < 0 || challengeIndex < 0) {
+      throw new Error("clientDataJSON에서 type 또는 challenge 인덱스를 찾지 못했습니다.");
+    }
+    const { r, s } = parseAsn1DerEcdsaSignature(new Uint8Array(assertion.response.signature));
+    return {
+      r,
+      s,
+      challengeIndex,
+      typeIndex,
+      authenticatorData: ethers.hexlify(new Uint8Array(assertion.response.authenticatorData)),
+      clientDataJSON,
+    };
+  }
+
+  function selectedPasskeyMode() {
+    const checked = document.querySelector('input[name="authPasskeyMode"]:checked');
+    return checked ? checked.value : "webcrypto-ram";
+  }
+
+  async function createSelectedPasskey(rpId, handle) {
+    if (selectedPasskeyMode() === "fido2-hardware") {
+      return createHardwareFido2Passkey(rpId, handle);
+    }
+    return generateBrowserPasskey(rpId);
+  }
+
+  async function buildSelectedPasskeyAssertion(passkey, challengeHex) {
+    if (passkey.mode === "fido2-hardware") {
+      return buildHardwareFido2Assertion(passkey, challengeHex);
+    }
+    return buildBrowserWebAuthnAssertion(passkey, challengeHex);
   }
 
   async function buildBrowserWebAuthnAssertion(passkey, challengeHex) {
@@ -890,8 +1017,8 @@
 
       let tx;
       let passkey = null;
-      if (window.crypto && window.crypto.subtle) {
-        passkey = await generateBrowserPasskey(rpId);
+      if (selectedPasskeyMode() === "fido2-hardware" || (window.crypto && window.crypto.subtle)) {
+        passkey = await createSelectedPasskey(rpId, handle);
         tx = await state.contracts.identityRegistry
           .connect(signer)
           .registerIdentityWithPasskey(
@@ -902,7 +1029,7 @@
             passkey.qx,
             passkey.qy,
             passkey.rpIdHash,
-            "Browser-P256-Passkey",
+            passkey.mode === "fido2-hardware" ? "Hardware-FIDO2-Passkey" : "Browser-P256-Passkey",
             txOpts
           );
       } else {
@@ -921,6 +1048,7 @@
         identityId: ev.args.identityId,
         handle: ev.args.handle,
         passkeyRegistered: Boolean(passkey),
+        passkeyMode: passkey ? passkey.mode : null,
         rpId: passkey ? passkey.rpId : null,
         txHash: rc.hash,
       };
@@ -961,14 +1089,22 @@
       const signer = requireSigner();
       await resolveCurrentIdentityId();
       const rpId = window.location.hostname || "localhost";
-      const passkey = await generateBrowserPasskey(rpId);
+      const handle = el("auth-handle").value.trim().toLowerCase();
+      const passkey = await createSelectedPasskey(rpId, handle);
       const txOpts = state.userSignerKind.includes("EIP-1193") ? {} : TX_OPTS;
       const tx = await state.contracts.identityRegistry
         .connect(signer)
-        .addPasskey(passkey.credentialIdHash, passkey.qx, passkey.qy, passkey.rpIdHash, `Passkey-${Date.now()}`, txOpts);
+        .addPasskey(
+          passkey.credentialIdHash,
+          passkey.qx,
+          passkey.qy,
+          passkey.rpIdHash,
+          `${passkey.mode === "fido2-hardware" ? "FIDO2" : "Passkey"}-${Date.now()}`,
+          txOpts
+        );
       const rc = await tx.wait();
       state.auth.passkey = passkey;
-      const out = { status: "PASSKEY_ADDED", credentialIdHash: passkey.credentialIdHash, rpId, txHash: rc.hash };
+      const out = { status: "PASSKEY_ADDED", passkeyMode: passkey.mode, credentialIdHash: passkey.credentialIdHash, rpId, txHash: rc.hash };
       el("auth-output").textContent = JSON.stringify(out, null, 2);
       addLog("P-256 Passkey 추가 등록 완료", out, "ok");
     } catch (err) {
@@ -1072,7 +1208,7 @@
         ttl,
         deadline
       );
-      const authAssertion = await buildBrowserWebAuthnAssertion(state.auth.passkey, challenge);
+      const authAssertion = await buildSelectedPasskeyAssertion(state.auth.passkey, challenge);
       const tx = await state.contracts.sessionManager.connect(relayer).loginWithPasskey(
         {
           identityId,
@@ -1146,7 +1282,7 @@
       };
       const walletSig = await signer.signTypedData(typedDomain, mfaTypes, mfaMsg);
       const digest = ethers.TypedDataEncoder.hash(typedDomain, mfaTypes, mfaMsg);
-      const authAssertion = await buildBrowserWebAuthnAssertion(state.auth.passkey, digest);
+      const authAssertion = await buildSelectedPasskeyAssertion(state.auth.passkey, digest);
 
       const tx = await state.contracts.sessionManager.connect(relayer).loginWithMfa(
         {
