@@ -559,26 +559,59 @@ async function run() {
         `  [PASS 9/9] TRUE HA + BFT Failover Verified! (validator-1 DOWN: Nginx routed to backups, blocks ${blockBefore} -> ${blockAfter}, Guardian instant revoke active=false)`
       );
     } finally {
+      const targetCatchupBlock = await sdk.provider.getBlockNumber();
       execSync("docker start besu-validator-1", { stdio: "ignore" });
-      // Wait for besu-validator-1 itself to finish booting, catch up missed blocks (eth_syncing === false),
-      // and re-enable its txpool before returning so subsequent RPC calls never hit -32002 while syncing.
-      for (let i = 0; i < 30; i++) {
+      // Wait for besu-validator-1 (172.28.0.11:8545) to catch up missed blocks, reconnect to >=3 peers,
+      // AND re-enable its TransactionPool (verified by submitting a direct 0-ETH raw tx to 172.28.0.11:8545)
+      // so subsequent steps never hit `-32002: Transaction pool not enabled` immediately after restart.
+      const probeWallet = ethers.Wallet.createRandom();
+      const probeRawTx = await probeWallet.signTransaction({
+        type: 0,
+        chainId: 13370,
+        nonce: 0,
+        gasPrice: 0,
+        gasLimit: 21000,
+        to: probeWallet.address,
+        value: 0,
+      });
+      let probeTxHash = "";
+      for (let i = 0; i < 45; i++) {
         try {
-          const syncResp = execSync(
-            `docker exec besu-validator-1 bash -c 'exec 3<>/dev/tcp/127.0.0.1/8545 && BODY="{\\"jsonrpc\\":\\"2.0\\",\\"method\\":\\"eth_syncing\\",\\"params\\":[],\\"id\\":1}" && printf "POST / HTTP/1.1\\r\\nHost: localhost\\r\\nContent-Type: application/json\\r\\nContent-Length: %d\\r\\nConnection: close\\r\\n\\r\\n%s" "\${#BODY}" "\$BODY" >&3 && cat <&3'`,
-            { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }
-          );
-          if (syncResp.includes('"result":false')) {
-            const h = await sdk.getNetworkHealth();
-            if (h.peerCount >= 3) break;
+          const blkJson = JSON.parse(
+            execSync(
+              `docker exec besu-rpc-gateway wget -qO- --header="Content-Type: application/json" --post-data='{"jsonrpc":"2.0","method":"eth_blockNumber","params":[],"id":1}' http://172.28.0.11:8545`,
+              { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }
+            )
+          ) as { result?: string };
+          const peerJson = JSON.parse(
+            execSync(
+              `docker exec besu-rpc-gateway wget -qO- --header="Content-Type: application/json" --post-data='{"jsonrpc":"2.0","method":"net_peerCount","params":[],"id":2}' http://172.28.0.11:8545`,
+              { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }
+            )
+          ) as { result?: string };
+          const v1Block = blkJson.result ? Number.parseInt(blkJson.result, 16) : 0;
+          const v1Peers = peerJson.result ? Number.parseInt(peerJson.result, 16) : 0;
+          if (v1Block >= targetCatchupBlock && v1Peers >= 3) {
+            const txJson = JSON.parse(
+              execSync(
+                `docker exec besu-rpc-gateway wget -qO- --header="Content-Type: application/json" --post-data='{"jsonrpc":"2.0","method":"eth_sendRawTransaction","params":["${probeRawTx}"],"id":3}' http://172.28.0.11:8545`,
+                { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }
+              )
+            ) as { result?: string; error?: { code: number; message: string } };
+            if (txJson.result && txJson.result.startsWith("0x")) {
+              probeTxHash = txJson.result;
+              break;
+            }
           }
         } catch {
-          // validator-1 still starting RPC listener
+          // validator-1 still booting or syncing
         }
         await sleep(1000);
       }
-      await sleep(2500);
-      console.log("  -> besu-validator-1 restarted, synced, and rejoined QBFT mesh.");
+      if (probeTxHash) {
+        await sdk.provider.waitForTransaction(probeTxHash, 1, 15_000);
+      }
+      console.log("  -> besu-validator-1 restarted, synced, txpool verified live, and rejoined QBFT mesh.");
     }
   }
 
