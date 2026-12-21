@@ -21,6 +21,12 @@ import { URLSearchParams } from "node:url";
 import { ethers } from "ethers";
 import { OnChainOAuthClient, computeScopeId } from "../sdk/src/oauthClient";
 import { computeDomainHash, formatDid } from "../sdk/src/authClient";
+import {
+  resolveDidDocument,
+  verifyOnChainVerifiableCredential,
+  W3C_DID_RESOLUTION_CONTENT_TYPE,
+  OnChainVerifiableCredential,
+} from "../sdk/src/w3c";
 
 const HOST = process.env.ADAPTER_HOST ?? "127.0.0.1";
 const PORT = Number(process.env.ADAPTER_PORT ?? "8080");
@@ -30,10 +36,10 @@ const MAX_BODY_BYTES = 16 * 1024;
 // Only enable unsigned lookup inside an isolated private backend network (never internet-facing).
 const ALLOW_UNSIGNED_INTERNAL_LOOKUP = process.env.ALLOW_UNSIGNED_INTERNAL_LOOKUP === "true";
 
-function sendJson(res: http.ServerResponse, status: number, payload: unknown) {
+function sendJson(res: http.ServerResponse, status: number, payload: unknown, contentType = "application/json; charset=utf-8") {
   const body = JSON.stringify(payload, (_k, v) => (typeof v === "bigint" ? v.toString() : v), 2);
   res.writeHead(status, {
-    "Content-Type": "application/json; charset=utf-8",
+    "Content-Type": contentType,
     "Cache-Control": "no-store",
     "Pragma": "no-cache",
     "X-Content-Type-Options": "nosniff",
@@ -61,9 +67,27 @@ function readBody(req: http.IncomingMessage): Promise<string> {
   });
 }
 
-function parseParams(contentType: string | undefined, raw: string): Record<string, string> {
+function parseJsonObject(raw: string): Record<string, unknown> | null {
+  try {
+    const parsed: unknown = JSON.parse(raw || "{}");
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      return null;
+    }
+    return parsed as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+function parseParams(contentType: string | undefined, raw: string): Record<string, string> | null {
   if (contentType && contentType.includes("application/json")) {
-    return JSON.parse(raw || "{}") as Record<string, string>;
+    const obj = parseJsonObject(raw);
+    if (!obj) return null;
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(obj)) {
+      if (typeof v === "string" || typeof v === "number") out[k] = String(v);
+    }
+    return out;
   }
   const params = new URLSearchParams(raw);
   const out: Record<string, string> = {};
@@ -115,6 +139,15 @@ export function createStatelessOAuthAdapter(sdk?: OnChainOAuthClient) {
           introspection_endpoint: `http://${HOST}:${PORT}/oauth/introspect`,
           pop_verification_endpoint: `http://${HOST}:${PORT}/oauth/verify-pop`,
           session_verification_endpoint: `http://${HOST}:${PORT}/auth/verify-session`,
+          did_resolution_endpoint: `http://${HOST}:${PORT}/did/`,
+          verifiable_credential_verification_endpoint: `http://${HOST}:${PORT}/w3c/credentials/verify`,
+          w3c_standards_supported: [
+            "DID-Core-1.0",
+            "DID-Resolution-1.0",
+            "VCDM-2.0",
+            "WebAuthn-Level-3",
+            "CAIP-10",
+          ],
           grant_types_supported: [
             "authorization_code",
             "client_credentials",
@@ -153,19 +186,54 @@ export function createStatelessOAuthAdapter(sdk?: OnChainOAuthClient) {
         });
       }
 
+      // W3C DID Core v1.0 & DID Resolution v1 Endpoint (`GET /did/<did>`)
+      if (req.method === "GET" && url.pathname.startsWith("/did/")) {
+        const rawDid = decodeURIComponent(url.pathname.slice("/did/".length));
+        const baseUrl = `http://${HOST}:${PORT}`;
+        const resolution = await resolveDidDocument(client, rawDid, baseUrl);
+        const errCode = resolution.didResolutionMetadata.error;
+        const status =
+          errCode === "notFound"
+            ? 404
+            : errCode === "invalidDid" || errCode === "methodNotSupported"
+              ? 400
+              : 200;
+        return sendJson(res, status, resolution, W3C_DID_RESOLUTION_CONTENT_TYPE);
+      }
+
+      // W3C Verifiable Credentials Data Model v2.0 Stateless On-Chain Verification (`POST /w3c/credentials/verify`)
+      if (req.method === "POST" && url.pathname === "/w3c/credentials/verify") {
+        const raw = await readBody(req);
+        const parsed = parseJsonObject(raw);
+        if (!parsed) {
+          return sendJson(res, 400, { error: "invalid_request", error_description: "Expected JSON object body" });
+        }
+        const vcCandidate = (parsed.verifiableCredential ?? parsed) as Partial<OnChainVerifiableCredential>;
+        const result = await verifyOnChainVerifiableCredential(client, vcCandidate);
+        return sendJson(res, 200, result);
+      }
+
       if ((req.method === "GET" || req.method === "POST") && url.pathname === "/oauth/userinfo") {
         // AUTH-SEC-6: Parse Proof-of-Possession assertion (from POST body or X-Pop-Assertion / X-Pop-Signature headers)
         let bodyObj: Record<string, unknown> = {};
         if (req.method === "POST") {
           const raw = await readBody(req);
-          bodyObj = JSON.parse(raw || "{}") as Record<string, unknown>;
+          const parsed = parseJsonObject(raw);
+          if (!parsed) {
+            return sendJson(res, 400, { error: "invalid_request", error_description: "Malformed JSON object" });
+          }
+          bodyObj = parsed;
         } else if (req.headers["x-pop-assertion"] && req.headers["x-pop-signature"]) {
           const rawHeader = String(req.headers["x-pop-assertion"]);
           const decoded = rawHeader.trim().startsWith("{")
             ? rawHeader
             : Buffer.from(rawHeader, "base64url").toString("utf8");
+          const parsedHeader = parseJsonObject(decoded);
+          if (!parsedHeader) {
+            return sendJson(res, 400, { error: "invalid_request", error_description: "Malformed X-Pop-Assertion JSON" });
+          }
           bodyObj = {
-            pop: JSON.parse(decoded),
+            pop: parsedHeader,
             signature: String(req.headers["x-pop-signature"]),
           };
         }
@@ -257,7 +325,11 @@ export function createStatelessOAuthAdapter(sdk?: OnChainOAuthClient) {
 
       if (req.method === "POST" && url.pathname === "/auth/verify-session") {
         const raw = await readBody(req);
-        const payload = JSON.parse(raw || "{}") as {
+        const parsedObj = parseJsonObject(raw);
+        if (!parsedObj) {
+          return sendJson(res, 400, { error: "invalid_request", error_description: "Malformed JSON object" });
+        }
+        const payload = parsedObj as {
           sessionId?: string;
           expectedDomain?: string;
           pop?: {
@@ -322,6 +394,9 @@ export function createStatelessOAuthAdapter(sdk?: OnChainOAuthClient) {
       if (req.method === "POST" && url.pathname === "/oauth/introspect") {
         const raw = await readBody(req);
         const body = parseParams(req.headers["content-type"], raw);
+        if (!body) {
+          return sendJson(res, 400, { error: "invalid_request", error_description: "Malformed request body" });
+        }
         const tokenId = (body.token ?? body.tokenId ?? "").trim();
         if (!/^0x[0-9a-fA-F]{64}$/.test(tokenId)) {
           return sendJson(res, 400, { error: "invalid_request", error_description: "token must be 32-byte hex" });
@@ -351,7 +426,11 @@ export function createStatelessOAuthAdapter(sdk?: OnChainOAuthClient) {
 
       if (req.method === "POST" && url.pathname === "/oauth/verify-pop") {
         const raw = await readBody(req);
-        const payload = JSON.parse(raw || "{}") as {
+        const parsedObj = parseJsonObject(raw);
+        if (!parsedObj) {
+          return sendJson(res, 400, { error: "invalid_request", error_description: "Malformed JSON object" });
+        }
+        const payload = parsedObj as {
           pop?: {
             tokenId: string;
             targetResource: string;

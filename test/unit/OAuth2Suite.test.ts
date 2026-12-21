@@ -1061,5 +1061,64 @@ describe("Production 100% On-Chain OAuth 2.0 Suite (UUPS + Multisig + Timelock +
         "LimitExceeded"
       );
     });
+
+    it("AUDIT-SEC-3 & AUDIT-SEC-4 Regression: blocks unsafe/fragment redirectUris, cancels off-chain consent nonces, and bounds metrics history", async function () {
+      // Enable open registration via governance temporarily to test _validateRedirectUri directly
+      const openRegData = clientRegistry.interface.encodeFunctionData("setOpenRegistration", [true]);
+      await executeViaGovernance(await clientRegistry.getAddress(), openRegData, "audit-open-reg");
+
+      const allowedScopes = [SCOPE_PROFILE_READ];
+      // Rejects XSS scheme (`javascript:`), non-loopback HTTP, and RFC 6749 §3.1.2 `#` fragments
+      await expect(
+        clientRegistry.connect(bob).registerClient({
+          name: "BadXSS",
+          authKey: ethers.ZeroAddress,
+          clientType: CLIENT_TYPE_PUBLIC,
+          allowedGrants: GRANT_AUTH_CODE,
+          redirectUris: ["javascript:alert(1)"],
+          allowedScopeIds: allowedScopes,
+        })
+      ).to.be.revertedWithCustomError(clientRegistry, "InvalidRequest");
+
+      await expect(
+        clientRegistry.connect(bob).registerClient({
+          name: "BadHttp",
+          authKey: ethers.ZeroAddress,
+          clientType: CLIENT_TYPE_PUBLIC,
+          allowedGrants: GRANT_AUTH_CODE,
+          redirectUris: ["http://evil.attacker.com/cb"],
+          allowedScopeIds: allowedScopes,
+        })
+      ).to.be.revertedWithCustomError(clientRegistry, "InvalidRequest");
+
+      await expect(
+        clientRegistry.connect(bob).registerClient({
+          name: "BadFrag",
+          authKey: ethers.ZeroAddress,
+          clientType: CLIENT_TYPE_PUBLIC,
+          allowedGrants: GRANT_AUTH_CODE,
+          redirectUris: ["https://app.example.com/cb#leak"],
+          allowedScopeIds: allowedScopes,
+        })
+      ).to.be.revertedWithCustomError(clientRegistry, "InvalidRequest");
+
+      // Allows RFC 8252 loopback HTTP (`http://localhost` & `http://127.0.0.1`) and standard HTTPS
+      await clientRegistry.connect(bob).registerClient({
+        name: "GoodLoopback",
+        authKey: ethers.ZeroAddress,
+        clientType: CLIENT_TYPE_PUBLIC,
+        allowedGrants: GRANT_AUTH_CODE,
+        redirectUris: ["http://localhost:3000/callback", "http://127.0.0.1:8080/cb", "https://app.example.com/cb"],
+        allowedScopeIds: allowedScopes,
+      });
+
+      // AUDIT-SEC-4B: Emergency off-chain EIP-712 consent nonce cancellation
+      const nonceBefore = await authServer.nonces(alice.address);
+      await authServer.connect(alice).invalidateConsentNonce();
+      expect(await authServer.nonces(alice.address)).to.equal(nonceBefore + 1n);
+
+      // AUDIT-SEC-4A: Telemetry ring buffer cap is active
+      expect(await vault.MAX_SERVICE_METRICS_HISTORY()).to.equal(1000n);
+    });
   });
 });

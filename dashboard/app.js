@@ -1084,6 +1084,137 @@
     }
   });
 
+  el("btn-auth-w3c-did").addEventListener("click", async () => {
+    try {
+      requireSigner();
+      const chainId = state.deployment.network.chainId;
+      const checksum = ethers.getAddress(state.userAddress);
+      const canonicalDid = `did:besu:${chainId}:${checksum.toLowerCase()}`;
+      const identityId = await state.contracts.identityRegistry.getIdentityIdByOwner(checksum);
+      const contexts = [
+        "https://www.w3.org/ns/did/v1",
+        "https://w3id.org/security/suites/jws-2020/v1",
+        "https://w3id.org/security/suites/secp256k1recovery-2020/v2",
+      ];
+
+      let resolution;
+      if (identityId !== ethers.ZeroHash) {
+        const idView = await state.contracts.identityRegistry.getIdentity(identityId);
+        if (!idView.active || idView.frozen) {
+          resolution = {
+            "@context": "https://w3id.org/did-resolution/v1",
+            didDocument: { "@context": contexts, id: canonicalDid },
+            didResolutionMetadata: { contentType: "application/did+ld+json" },
+            didDocumentMetadata: { deactivated: true, versionId: idView.recoveryEpoch.toString() },
+          };
+        } else {
+          const pkIds = Array.from(await state.contracts.identityRegistry.getPasskeyIds(identityId));
+          const pks = await Promise.all(pkIds.map((pid) => state.contracts.identityRegistry.getPasskey(identityId, pid)));
+          const ctrlId = `${canonicalDid}#controller-key`;
+          const vms = [
+            {
+              id: ctrlId,
+              type: "EcdsaSecp256k1RecoveryMethod2020",
+              controller: canonicalDid,
+              blockchainAccountId: `eip155:${chainId}:${checksum}`,
+            },
+          ];
+          const authRefs = [ctrlId];
+          for (const pk of pks) {
+            if (!pk.active) continue;
+            const vmId = `${canonicalDid}#passkey-${String(pk.credentialIdHash).slice(2, 10).toLowerCase()}`;
+            vms.push({
+              id: vmId,
+              type: "JsonWebKey2020",
+              controller: canonicalDid,
+              publicKeyJwk: {
+                kty: "EC",
+                crv: "P-256",
+                x: bytesToBase64Url(ethers.getBytes(pk.qx)),
+                y: bytesToBase64Url(ethers.getBytes(pk.qy)),
+              },
+            });
+            authRefs.push(vmId);
+          }
+          const services = [
+            {
+              id: `${canonicalDid}#oauth2-server`,
+              type: "OAuth2AuthorizationServer",
+              serviceEndpoint: `evm:${chainId}:${state.deployment.contracts.OAuthAuthorizationServer}`,
+            },
+            {
+              id: `${canonicalDid}#oidc-userinfo`,
+              type: "OpenIDConnectUserInfo",
+              serviceEndpoint: `evm:${chainId}:${state.deployment.contracts.OnChainSessionManager}`,
+            },
+          ];
+          if (idView.encryptedMetadataUri) {
+            services.push({
+              id: `${canonicalDid}#encrypted-profile`,
+              type: "EncryptedProfileVault",
+              serviceEndpoint: idView.encryptedMetadataUri,
+            });
+          }
+          resolution = {
+            "@context": "https://w3id.org/did-resolution/v1",
+            didDocument: {
+              "@context": contexts,
+              id: canonicalDid,
+              controller: canonicalDid,
+              alsoKnownAs: [
+                `did:pkh:eip155:${chainId}:${checksum}`,
+                `urn:caip10:eip155:${chainId}:${checksum}`,
+                `urn:besu:identity:${identityId.toLowerCase()}`,
+                ...(idView.handle ? [`urn:besu:handle:${idView.handle}`] : []),
+              ],
+              verificationMethod: vms,
+              authentication: authRefs,
+              assertionMethod: authRefs,
+              capabilityInvocation: [ctrlId],
+              service: services,
+            },
+            didResolutionMetadata: { contentType: "application/did+ld+json" },
+            didDocumentMetadata: {
+              created: new Date(Number(idView.createdAt) * 1000).toISOString(),
+              updated: new Date(Number(idView.updatedAt) * 1000).toISOString(),
+              deactivated: false,
+              versionId: idView.recoveryEpoch.toString(),
+              canonicalId: canonicalDid,
+            },
+          };
+        }
+      } else {
+        const ctrlId = `${canonicalDid}#controller-key`;
+        resolution = {
+          "@context": "https://w3id.org/did-resolution/v1",
+          didDocument: {
+            "@context": contexts,
+            id: canonicalDid,
+            controller: canonicalDid,
+            alsoKnownAs: [`did:pkh:eip155:${chainId}:${checksum}`],
+            verificationMethod: [
+              {
+                id: ctrlId,
+                type: "EcdsaSecp256k1RecoveryMethod2020",
+                controller: canonicalDid,
+                blockchainAccountId: `eip155:${chainId}:${checksum}`,
+              },
+            ],
+            authentication: [ctrlId],
+            assertionMethod: [ctrlId],
+            capabilityInvocation: [ctrlId],
+          },
+          didResolutionMetadata: { contentType: "application/did+ld+json" },
+          didDocumentMetadata: { deactivated: false, canonicalId: canonicalDid },
+        };
+      }
+      el("auth-output").textContent = JSON.stringify(resolution, null, 2);
+      addLog("W3C DID Core v1.0 Document 조회 완료", { id: canonicalDid, deactivated: resolution.didDocumentMetadata.deactivated }, "ok");
+    } catch (err) {
+      el("auth-output").textContent = "W3C DID 조회 오류: " + (err.shortMessage || err.message);
+    }
+  });
+
   el("btn-auth-add-passkey").addEventListener("click", async () => {
     try {
       const signer = requireSigner();

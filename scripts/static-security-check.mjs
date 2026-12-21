@@ -224,6 +224,56 @@ check(
   /spawn_ws_new_heads_watcher/.test(rustAdapterSrc) && /resolve_rpc_urls/.test(rustAdapterSrc)
 );
 
+// AUDIT-SEC-1..5, W3C Blockchain Standards & PERF-OPT-1..3 invariants
+const vaultSrc = fs.readFileSync(path.join(rootDir, "contracts/resource/SampleResourceVault.sol"), "utf8");
+const w3cSdkSrc = fs.readFileSync(path.join(rootDir, "sdk/src/w3c.ts"), "utf8");
+const oauthClientSdkSrc = fs.readFileSync(path.join(rootDir, "sdk/src/oauthClient.ts"), "utf8");
+const rustMonitorSrc = fs.readFileSync(path.join(rootDir, "rust-services/src/bin/monitor.rs"), "utf8");
+const rustGcSrc = fs.readFileSync(path.join(rootDir, "rust-services/src/bin/gc.rs"), "utf8");
+
+check(
+  "OnChainIdentityRegistry stamps lastSecurityResetAt unconditionally on Owner & Guardian freeze (AUDIT-SEC-1)",
+  /function setAccountFrozen[\s\S]*?if \(frozen\)[\s\S]*?rec\.lastSecurityResetAt = nowTs;\s*rec\.updatedAt = nowTs;\s*_wipeSessionsBestEffort/.test(identityRegSrc)
+);
+check(
+  "WebAuthnP256Verifier enforces W3C WebAuthn §7.2 crossOrigin:false, HTTPS/loopback origin & DoS caps (AUDIT-SEC-2)",
+  /MAX_AUTH_DATA_BYTES/.test(webAuthnVerifierSrc) &&
+  /MAX_CLIENT_DATA_JSON_BYTES/.test(webAuthnVerifierSrc) &&
+  /'"crossOrigin":true'/.test(webAuthnVerifierSrc) &&
+  /'"origin":"https:\/\/'/.test(webAuthnVerifierSrc)
+);
+check(
+  "OAuthClientRegistry enforces RFC 6749 §3.1.2 HTTPS/loopback & fragment-free redirectUris (AUDIT-SEC-3)",
+  /function _validateRedirectUri/.test(clientRegSrc) &&
+  /c == 0x23/.test(clientRegSrc)
+);
+check(
+  "SampleResourceVault bounds telemetry via MAX_SERVICE_METRICS_HISTORY ring buffer & nonce emergency cancel exists (AUDIT-SEC-4)",
+  /MAX_SERVICE_METRICS_HISTORY = 1000/.test(vaultSrc) &&
+  /function invalidateConsentNonce/.test(authServerSrc) &&
+  /function invalidateLoginNonce/.test(sessionMgrSrc)
+);
+check(
+  "Rust monitor blocks SSRF webhook targets & TS adapter guards non-object JSON payloads (AUDIT-SEC-5)",
+  /fn validate_webhook_url/.test(rustMonitorSrc) &&
+  /function parseJsonObject/.test(adapterSrc)
+);
+check(
+  "W3C DID Core v1.0, DID Resolution v1, CAIP-10 & W3C VCDM v2.0 implemented across SDK, TS Adapter & Rust Adapter",
+  /https:\/\/www\.w3\.org\/ns\/did\/v1/.test(w3cSdkSrc) &&
+  /https:\/\/www\.w3\.org\/ns\/credentials\/v2/.test(w3cSdkSrc) &&
+  /\/did\//.test(adapterSrc) &&
+  /\/w3c\/credentials\/verify/.test(adapterSrc) &&
+  /\/did\/\{\*did\}/.test(rustAdapterSrc) &&
+  /\/w3c\/credentials\/verify/.test(rustAdapterSrc)
+);
+check(
+  "Zero-copy Singleflight cache, incremental 64-way Rust GC & SDK JSON-RPC batching enabled (PERF-OPT-1/2/3)",
+  /SingleflightCell/.test(rustAdapterSrc) &&
+  /GcCursorState/.test(rustGcSrc) &&
+  /batchMaxCount:\s*32/.test(oauthClientSdkSrc)
+);
+
 // Infrastructure invariants
 const composeSrc = fs.readFileSync(path.join(rootDir, "docker-compose.yml"), "utf8");
 const nginxSrc = fs.readFileSync(path.join(rootDir, "gateway/nginx.conf"), "utf8");
@@ -244,6 +294,12 @@ check(
 check("nginx.conf: TLS 1.3 + HTTPS :8443 configured", /listen 8443 ssl;/.test(nginxSrc) && /TLSv1\.3/.test(nginxSrc));
 check("nginx.conf: Strict CSP without unsafe-inline", /script-src 'self'/.test(nginxSrc) && !/unsafe-inline/.test(nginxSrc));
 check("nginx.conf: Per-IP rate limiting configured", /limit_req_zone/.test(nginxSrc));
+check(
+  "nginx.conf: Slowloris & socket timeout hardening + gzip static compression configured (AUDIT-SEC-5 / PERF)",
+  /client_header_timeout\s+10s;/.test(nginxSrc) &&
+  /reset_timedout_connection\s+on;/.test(nginxSrc) &&
+  /gzip\s+on;/.test(nginxSrc)
+);
 check(
   "nginx.conf: Blocks sandboxed iframe `Origin: null` CORS bypass (INFRA-SEC-2)",
   !/"null"\s+"null"/.test(nginxSrc)

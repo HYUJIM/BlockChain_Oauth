@@ -153,6 +153,16 @@ contract OnChainSessionManager is
         defaultSessionTtl = ttlSeconds;
     }
 
+    /**
+     * @notice O(1) emergency cancellation of any unsubmitted off-chain SIWE / Passkey / MFA login challenge.
+     */
+    function invalidateLoginNonce() external returns (uint256 newNonce) {
+        bytes32 identityId = identityRegistry.getIdentityIdByOwner(msg.sender);
+        if (identityId == bytes32(0)) revert OnChainAuthErrors.IdentityNotFound(bytes32(0));
+        newNonce = _loginNonces[identityId] + 1;
+        _loginNonces[identityId] = newNonce;
+    }
+
     // ── Login Method 1A: Direct Zero-Gas Wallet Login ─────────────────────────
 
     function loginWithWallet(

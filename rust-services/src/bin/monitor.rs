@@ -134,11 +134,36 @@ fn append_ndjson(log_path: &PathBuf, line: &str) {
     }
 }
 
-fn dispatch_webhook(http: &Client, webhook_url: &str, payload: Value, metrics: Arc<MonitorMetrics>) {
+/// AUDIT-SEC-5: Prevent accidental SSRF to cloud metadata (e.g. 169.254.169.254) or non-HTTPS internal hosts.
+fn validate_webhook_url(url: &str) -> Result<(), String> {
+    let lower = url.to_ascii_lowercase();
+    if lower.starts_with("https://")
+        || lower.starts_with("http://127.0.0.1")
+        || lower.starts_with("http://localhost")
+    {
+        Ok(())
+    } else {
+        Err(format!(
+            "ALERT_WEBHOOK_URL must use https:// (or loopback http://127.0.0.1 / http://localhost), got '{url}'"
+        ))
+    }
+}
+
+fn dispatch_webhook(
+    http: &Client,
+    webhook_url: &str,
+    bearer_token: Option<String>,
+    payload: Value,
+    metrics: Arc<MonitorMetrics>,
+) {
     let client = http.clone();
     let url = webhook_url.to_string();
     tokio::spawn(async move {
-        match client.post(&url).json(&payload).send().await {
+        let mut req = client.post(&url).json(&payload);
+        if let Some(tok) = bearer_token {
+            req = req.bearer_auth(tok);
+        }
+        match req.send().await {
             Ok(resp) if resp.status().is_success() => {
                 metrics.webhooks_dispatched.fetch_add(1, Ordering::Relaxed);
             }
@@ -154,10 +179,13 @@ fn dispatch_webhook(http: &Client, webhook_url: &str, payload: Value, metrics: A
 
 async fn handle_metrics(State(metrics): State<Arc<MonitorMetrics>>) -> Response {
     let mut res = (StatusCode::OK, metrics.render_prometheus()).into_response();
-    res.headers_mut().insert(
+    let h = res.headers_mut();
+    h.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
     );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     res
 }
 
@@ -169,6 +197,13 @@ async fn main() {
     let rpc = RpcClient::new_pool(rpc_urls).expect("Failed to init RPC client");
     let auth_server_addr = parse_address(&manifest.contracts.OAuthAuthorizationServer).expect("authServer addr");
     let webhook_url = std::env::var("ALERT_WEBHOOK_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if let Some(ref url) = webhook_url {
+        validate_webhook_url(url).expect("Unsafe ALERT_WEBHOOK_URL");
+    }
+    let webhook_bearer = std::env::var("ALERT_WEBHOOK_BEARER_TOKEN")
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
@@ -220,6 +255,7 @@ async fn main() {
                 sig_map: &HashMap<String, (&'static str, &'static str)>,
                 log_path: &PathBuf,
                 webhook_url: &Option<String>,
+                webhook_bearer: &Option<String>,
                 webhook_http: &Client| {
         let from_start = last_block.map(|b| b + 1).unwrap_or(0);
         let rpc = rpc.clone();
@@ -228,6 +264,7 @@ async fn main() {
         let sig_map = sig_map.clone();
         let log_path = log_path.clone();
         let webhook_url = webhook_url.clone();
+        let webhook_bearer = webhook_bearer.clone();
         let webhook_http = webhook_http.clone();
         async move {
             let (blk, peers, vals) = tokio::join!(
@@ -285,7 +322,13 @@ async fn main() {
                     append_ndjson(&log_path, &line);
                     println!("[rust-security-monitor] [{severity}] {ev_name} (block #{blk_num}) tx={}", log.transaction_hash);
                     if let Some(ref url) = webhook_url {
-                        dispatch_webhook(&webhook_http, url, entry, Arc::clone(&metrics));
+                        dispatch_webhook(
+                            &webhook_http,
+                            url,
+                            webhook_bearer.clone(),
+                            entry,
+                            Arc::clone(&metrics),
+                        );
                     }
                 }
             }
@@ -302,6 +345,7 @@ async fn main() {
         &sig_map,
         &log_path,
         &webhook_url,
+        &webhook_bearer,
         &webhook_http,
     )
     .await
@@ -346,6 +390,7 @@ async fn main() {
                 &sig_map,
                 &log_path,
                 &webhook_url,
+                &webhook_bearer,
                 &webhook_http,
             )
             .await

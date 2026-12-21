@@ -25,6 +25,12 @@ import {
   signRotateOwnerConsent,
   signPopAssertion,
 } from "../../sdk/src/eip712";
+import type { OnChainOAuthClient } from "../../sdk/src/oauthClient";
+import {
+  resolveDidDocument,
+  issueOnChainVerifiableCredential,
+  verifyOnChainVerifiableCredential,
+} from "../../sdk/src/w3c";
 
 const GRANT_AUTH_CODE = 1 << 0;
 const GRANT_REFRESH_TOKEN = 1 << 2;
@@ -880,5 +886,225 @@ describe("Production 100% On-Chain Blockchain Login, Passkey (WebAuthn P-256), S
     await identityRegistry.connect(g2).approveRecovery(expId);
     await time.increase(8 * 24 * 3600); // > 7 days expiry
     await expect(identityRegistry.connect(relayer).executeRecovery(expId)).to.be.reverted;
+  });
+
+  it("8. Security Audit & W3C Blockchain Standards Suite (AUDIT-SEC-1 Owner Freeze Reset, AUDIT-SEC-2 WebAuthn §7.2, Login Nonce Cancel, W3C DID Core v1.0 & VCDM v2.0)", async function () {
+    const {
+      chainId,
+      alice,
+      bob,
+      relayer,
+      attacker,
+      authServer,
+      tokenManager,
+      identityRegistry,
+      sessionManager,
+      openidId,
+      profileId,
+      pubClientId,
+    } = await deployFullStackFixture();
+
+    const pk = generatePasskeyKeyPair("sso.local");
+    await identityRegistry
+      .connect(alice)
+      .registerIdentityWithPasskey(
+        "alice_w3c",
+        ethers.keccak256(ethers.toUtf8Bytes("enc-meta")),
+        "ipfs://w3c-profile",
+        pk.credentialIdHash,
+        pk.qx,
+        pk.qy,
+        pk.rpIdHash,
+        "YubiKey-W3C"
+      );
+    const aliceId = await identityRegistry.getIdentityIdByOwner(alice.address);
+
+    // 1) AUDIT-SEC-1: Owner SELF-FREEZES then SELF-UNFREEZES -> pre-freeze OAuth token MUST remain permanently dead!
+    const ver = crypto.randomBytes(48).toString("base64url");
+    const chal = "0x" + crypto.createHash("sha256").update(ver).digest("hex");
+    const cnf = ethers.Wallet.createRandom();
+    await ethers.provider.send("hardhat_setBalance", [cnf.address, "0xde0b6b3a7640000"]);
+    const aTx = await authServer.connect(alice).authorize({
+      clientId: pubClientId,
+      cnfKey: cnf.address,
+      redirectUri: "https://sso.local/cb",
+      codeChallenge: chal,
+      scopeIds: [openidId, profileId],
+      stateHash: ethers.keccak256(ethers.toUtf8Bytes("owner-freeze-test")),
+    });
+    const codeId = parseEventArgs(await aTx.wait(), authServer, "AuthorizationCodeIssued").authCodeId;
+    const eTx = await authServer.connect(cnf.connect(ethers.provider)).exchangeAuthorizationCode(codeId, ver, "https://sso.local/cb");
+    const preOwnerFreezeAt = parseEventArgs(await eTx.wait(), authServer, "AuthorizationCodeExchanged").accessTokenId;
+    expect((await tokenManager.introspect(preOwnerFreezeAt)).active).to.equal(true);
+
+    // Alice self-freezes and then self-unfreezes
+    await time.increase(2);
+    await identityRegistry.connect(alice).setAccountFrozen(aliceId, true);
+    expect((await tokenManager.introspect(preOwnerFreezeAt)).active).to.equal(false);
+    await identityRegistry.connect(alice).setAccountFrozen(aliceId, false);
+    // CRITICAL AUDIT-SEC-1 assertion: pre-freeze stolen token MUST NOT resurrect after owner unfreezes!
+    expect((await tokenManager.introspect(preOwnerFreezeAt)).active).to.equal(false);
+    expect((await sessionManager.getOidcClaimsForOAuthToken(preOwnerFreezeAt)).active).to.equal(false);
+
+    // 2) AUDIT-SEC-2 / W3C WebAuthn Level 3 §7.2: Reject `crossOrigin:true` & non-HTTPS/non-loopback `origin`
+    const domainHash = computeDomainHash("portal.sso.local");
+    const pkNonce = await sessionManager.getLoginNonce(aliceId);
+    const pkDeadline = BigInt(await time.latest()) + 300n;
+    const pkChallenge = await sessionManager.computeWebAuthnLoginChallenge(
+      aliceId,
+      pk.credentialIdHash,
+      bob.address,
+      domainHash,
+      ethers.ZeroHash,
+      pkNonce,
+      3600n,
+      pkDeadline
+    );
+
+    // Attack A: Cross-origin iframe assertion (`"crossOrigin":true`) with valid P-256 signature -> BLOCKED!
+    const crossOriginAuth = buildWebAuthnAssertion(pk, pkChallenge, { crossOrigin: true });
+    await expect(
+      sessionManager.connect(relayer).loginWithPasskey({
+        identityId: aliceId,
+        credentialIdHash: pk.credentialIdHash,
+        sessionKey: bob.address,
+        domainHash,
+        deviceLabelHash: ethers.ZeroHash,
+        ttl: 3600n,
+        deadline: pkDeadline,
+        auth: crossOriginAuth,
+      })
+    ).to.be.reverted;
+
+    // Attack B: Plaintext non-loopback HTTP origin (`"origin":"http://sso.local"`) -> BLOCKED!
+    const insecureOriginAuth = buildWebAuthnAssertion(pk, pkChallenge, { origin: "http://sso.local" });
+    await expect(
+      sessionManager.connect(relayer).loginWithPasskey({
+        identityId: aliceId,
+        credentialIdHash: pk.credentialIdHash,
+        sessionKey: bob.address,
+        domainHash,
+        deviceLabelHash: ethers.ZeroHash,
+        ttl: 3600n,
+        deadline: pkDeadline,
+        auth: insecureOriginAuth,
+      })
+    ).to.be.reverted;
+
+    // Attack C: Oversized >1024-byte `clientDataJSON` DoS payload -> BLOCKED!
+    const bloatedOriginAuth = buildWebAuthnAssertion(pk, pkChallenge, {
+      origin: "https://sso.local/" + "a".repeat(1050),
+    });
+    await expect(
+      sessionManager.connect(relayer).loginWithPasskey({
+        identityId: aliceId,
+        credentialIdHash: pk.credentialIdHash,
+        sessionKey: bob.address,
+        domainHash,
+        deviceLabelHash: ethers.ZeroHash,
+        ttl: 3600n,
+        deadline: pkDeadline,
+        auth: bloatedOriginAuth,
+      })
+    ).to.be.reverted;
+
+    // Legitimate W3C WebAuthn assertion (`https://sso.local` + `crossOrigin:false`) succeeds!
+    const validAuth = buildWebAuthnAssertion(pk, pkChallenge);
+    await sessionManager.connect(relayer).loginWithPasskey({
+      identityId: aliceId,
+      credentialIdHash: pk.credentialIdHash,
+      sessionKey: bob.address,
+      domainHash,
+      deviceLabelHash: ethers.ZeroHash,
+      ttl: 3600n,
+      deadline: pkDeadline,
+      auth: validAuth,
+    });
+
+    // 3) AUDIT-SEC-4B: Emergency off-chain EIP-712 login nonce cancellation
+    const sigNonce = await sessionManager.getLoginNonce(aliceId);
+    const sigDeadline = BigInt(await time.latest()) + 300n;
+    const leakedDeviceHash = computeDeviceLabelHash("Leaked-Offchain-Sig");
+    const preSignedLogin = await signLoginWithSig(alice, chainId, await sessionManager.getAddress(), {
+      identityId: aliceId,
+      sessionKey: attacker.address,
+      domainHash,
+      deviceLabelHash: leakedDeviceHash,
+      nonce: sigNonce,
+      ttl: 3600n,
+      deadline: sigDeadline,
+    });
+    await sessionManager.connect(alice).invalidateLoginNonce();
+    await expect(
+      sessionManager
+        .connect(attacker)
+        .loginWithSignature(
+          {
+            identityId: aliceId,
+            sessionKey: attacker.address,
+            domainHash,
+            deviceLabelHash: leakedDeviceHash,
+            ttl: 3600n,
+            deadline: sigDeadline,
+          },
+          preSignedLogin
+        )
+    ).to.be.reverted;
+
+    // 4) W3C DID Core v1.0 & W3C Verifiable Credentials Data Model v2.0
+    const w3cClientMock = {
+      provider: ethers.provider,
+      identityRegistry,
+      manifest: {
+        network: { chainId: Number(chainId) },
+        contracts: {
+          OAuthAuthorizationServer: await authServer.getAddress(),
+          OnChainIdentityRegistry: await identityRegistry.getAddress(),
+          OnChainSessionManager: await sessionManager.getAddress(),
+        },
+      },
+    } as unknown as OnChainOAuthClient;
+
+    const didRes = await resolveDidDocument(
+      w3cClientMock,
+      `did:besu:${chainId}:handle:alice_w3c`,
+      "https://oauth.besu.local"
+    );
+    expect(didRes.didDocument).to.not.equal(null);
+    expect(didRes.didDocument!["@context"]).to.include("https://www.w3.org/ns/did/v1");
+    expect(didRes.didDocumentMetadata.deactivated).to.equal(false);
+    expect(didRes.didDocument!.verificationMethod!.length).to.equal(2); // secp256k1 CAIP-10 + P-256 Passkey JWK!
+    expect(didRes.didDocument!.verificationMethod![0].blockchainAccountId).to.equal(
+      `eip155:${chainId}:${ethers.getAddress(alice.address)}`
+    );
+    expect(didRes.didDocument!.verificationMethod![1].publicKeyJwk?.crv).to.equal("P-256");
+
+    await identityRegistry.connect(bob).registerIdentity("bob_vc", ethers.ZeroHash, "");
+    const vc = await issueOnChainVerifiableCredential(w3cClientMock, alice, {
+      subjectAddress: bob.address,
+      ttlSeconds: 3600,
+    });
+    expect(vc["@context"]).to.include("https://www.w3.org/ns/credentials/v2");
+
+    const okCheck = await verifyOnChainVerifiableCredential(w3cClientMock, vc);
+    expect(okCheck.verified).to.equal(true);
+
+    // Tampering with subject roles invalidates EIP-712 proof
+    const tamperedVc = { ...vc, credentialSubject: { ...vc.credentialSubject, roles: "999" } };
+    const tamperedCheck = await verifyOnChainVerifiableCredential(w3cClientMock, tamperedVc);
+    expect(tamperedCheck.verified).to.equal(false);
+    expect(tamperedCheck.reason).to.equal("proof_signer_mismatch");
+
+    // On-chain account deactivation IMMEDIATELY revokes the W3C Verifiable Credential AND marks DID deactivated:true!
+    await identityRegistry.connect(bob).deactivateAccount();
+    const revokedVcCheck = await verifyOnChainVerifiableCredential(w3cClientMock, vc);
+    expect(revokedVcCheck.verified).to.equal(false);
+    expect(revokedVcCheck.reason).to.equal("subject_revoked_or_frozen_on_chain");
+
+    const bobDeactivatedDid = await resolveDidDocument(
+      w3cClientMock,
+      `did:besu:${chainId}:${bob.address.toLowerCase()}`
+    );
+    expect(bobDeactivatedDid.didDocumentMetadata.deactivated).to.equal(true);
   });
 });

@@ -25,6 +25,7 @@ contract SampleResourceVault is OAuthResourceGuard {
     uint256 public constant MAX_URI_LENGTH = 256;
     uint256 public constant MAX_CIPHERTEXT_BYTES = 1024;
     uint256 public constant MAX_ENTRIES_PER_OWNER = 1000;
+    uint256 public constant MAX_SERVICE_METRICS_HISTORY = 1000;
     uint256 public constant MAX_PAGE_SIZE = 100;
 
     struct EncryptedProfileCommitment {
@@ -52,6 +53,7 @@ contract SampleResourceVault is OAuthResourceGuard {
     mapping(address owner => EncryptedProfileCommitment) private _profiles;
     mapping(address owner => EncryptedVaultEntry[]) private _entries;
     ServiceMetric[] private _metrics;
+    uint256 private _metricsCursor;
 
     event ProfileCommitmentUpdated(address indexed owner, bytes32 indexed profileHash);
     event EncryptedEntryAdded(
@@ -177,15 +179,21 @@ contract SampleResourceVault is OAuthResourceGuard {
         if (bytes(metricName).length == 0 || bytes(metricName).length > 64) {
             revert OAuthErrors.InvalidRequest("invalid_metric_name");
         }
-        metricIndex = _metrics.length;
-        _metrics.push(
-            ServiceMetric({
-                clientId: clientId,
-                metricName: metricName,
-                value: value,
-                recordedAt: uint64(block.timestamp)
-            })
-        );
+        ServiceMetric memory item = ServiceMetric({
+            clientId: clientId,
+            metricName: metricName,
+            value: value,
+            recordedAt: uint64(block.timestamp)
+        });
+        // AUDIT-SEC-4 FIX: Bounded ring-buffer prevents unbounded storage growth on Zero-Gas network
+        if (_metrics.length < MAX_SERVICE_METRICS_HISTORY) {
+            metricIndex = _metrics.length;
+            _metrics.push(item);
+        } else {
+            metricIndex = _metricsCursor % MAX_SERVICE_METRICS_HISTORY;
+            _metrics[metricIndex] = item;
+            _metricsCursor = metricIndex + 1;
+        }
         emit ServiceMetricRecorded(clientId, metricName, value, metricIndex);
     }
 

@@ -1,6 +1,5 @@
 use alloy_primitives::{keccak256, Address, Bytes, FixedBytes, B256, U256};
 use alloy_sol_types::sol;
-use dashmap::DashMap;
 use futures_util::{SinkExt, StreamExt};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -117,6 +116,41 @@ sol! {
         uint8 authMethod;
         bool mfaEnabled;
         string acr;
+    }
+
+    struct IdentityView {
+        bytes32 identityId;
+        address owner;
+        string handle;
+        bytes32 metadataHash;
+        string encryptedMetadataUri;
+        uint256 roles;
+        uint64 createdAt;
+        uint64 updatedAt;
+        uint64 recoveryEpoch;
+        uint32 activePasskeyCount;
+        bool active;
+        bool frozen;
+        bool mfaRequired;
+    }
+
+    struct PasskeyView {
+        bytes32 credentialIdHash;
+        bytes32 qx;
+        bytes32 qy;
+        bytes32 rpIdHash;
+        string label;
+        uint64 createdAt;
+        bool active;
+    }
+
+    interface IOnChainIdentityRegistryView {
+        function getIdentity(bytes32 identityId) external view returns (IdentityView memory);
+        function getIdentityIdByOwner(address owner) external view returns (bytes32);
+        function getIdentityIdByHandle(string calldata handle) external view returns (bytes32);
+        function getPasskeyIds(bytes32 identityId) external view returns (bytes32[] memory);
+        function getPasskey(bytes32 identityId, bytes32 credentialIdHash) external view returns (PasskeyView memory);
+        function isOwnerUsableForIssuedAt(address owner, uint64 issuedAt) external view returns (bool);
     }
 
     interface IOAuthAuthorizationServerView {
@@ -597,12 +631,12 @@ impl RpcClient {
 }
 
 /// OPT-PERF-3: Push-based WebSocket `eth_subscribe("newHeads")` watcher.
-/// Clears block-tagged cache instantaneously (~1-2ms after QBFT block finality) with automatic reconnect.
+/// Invokes `on_new_block` instantaneously (~1-2ms after QBFT block finality) with automatic reconnect.
 pub fn spawn_ws_new_heads_watcher(
     ws_url: String,
     current_block: Arc<AtomicU64>,
-    block_cache: Arc<DashMap<String, Arc<String>>>,
     ws_heads_total: Arc<AtomicU64>,
+    on_new_block: Arc<dyn Fn() + Send + Sync>,
 ) {
     tokio::spawn(async move {
         let mut backoff_secs = 1u64;
@@ -634,7 +668,7 @@ pub fn spawn_ws_new_heads_watcher(
                                             if let Ok(blk) = parse_hex_u64(num_hex) {
                                                 let prev = current_block.swap(blk, Ordering::Relaxed);
                                                 if blk > prev {
-                                                    block_cache.clear();
+                                                    on_new_block();
                                                 }
                                                 ws_heads_total.fetch_add(1, Ordering::Relaxed);
                                             }

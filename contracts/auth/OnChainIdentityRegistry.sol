@@ -270,10 +270,11 @@ contract OnChainIdentityRegistry is
             rec.frozen = true;
             if (isGuardian || isAdmin) {
                 rec.frozenByGuardian = true;
-                // Permanently invalidate pre-freeze OAuth tokens even after a future admin unfreeze
-                rec.lastSecurityResetAt = uint64(block.timestamp);
             }
-            rec.updatedAt = uint64(block.timestamp);
+            // AUDIT-SEC-1 FIX: Permanently invalidate pre-freeze OAuth tokens on ALL freezes (Owner, Guardian, or Admin)
+            uint64 nowTs = uint64(block.timestamp);
+            rec.lastSecurityResetAt = nowTs;
+            rec.updatedAt = nowTs;
             _wipeSessionsBestEffort(identityId);
         } else {
             // Compromised owner key CANNOT bypass an emergency Guardian/Admin freeze

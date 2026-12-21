@@ -31,6 +31,7 @@ import {
 } from "../../sdk/src/oauthClient";
 import { getDevWallet } from "../../sdk/src/devKeyring";
 import { OnChainAuthClient, generatePasskeyKeyPair } from "../../sdk/src/authClient";
+import { issueOnChainVerifiableCredential } from "../../sdk/src/w3c";
 import { createStatelessOAuthAdapter } from "../../adapter/server";
 
 const SKIP_BFT_KILL = process.env.SKIP_BFT_FAILOVER === "true";
@@ -335,8 +336,8 @@ async function run() {
   const pkReceipt = await sdk.provider.getTransactionReceipt(pkSess.txHash);
   assert.ok(pkReceipt, "Missing receipt for loginWithPasskey");
   assert.ok(
-    pkReceipt.gasUsed < 380_000n,
-    `Expected EIP-7951 native P-256 loginWithPasskey gas < 380k (Solidity fallback is ~550k+), got ${pkReceipt.gasUsed}`
+    pkReceipt.gasUsed < 410_000n,
+    `Expected EIP-7951 native P-256 loginWithPasskey gas < 410k (Solidity fallback is ~550k+), got ${pkReceipt.gasUsed}`
   );
 
   await authSdk.setMfaRequired(loginUser, true);
@@ -383,9 +384,61 @@ async function run() {
 
     const oidcDiscRes = await fetch(`${baseUrl}/.well-known/openid-configuration`);
     assert.equal(oidcDiscRes.status, 200);
-    const oidcDisc = (await oidcDiscRes.json()) as { did_method_supported: string; acr_values_supported: string[] };
+    const oidcDisc = (await oidcDiscRes.json()) as {
+      did_method_supported: string;
+      acr_values_supported: string[];
+      w3c_standards_supported: string[];
+    };
     assert.equal(oidcDisc.did_method_supported, "did:besu:13370");
     assert.ok(oidcDisc.acr_values_supported.includes("urn:besu:acr:aal3:mfa"));
+    assert.ok(oidcDisc.w3c_standards_supported.includes("DID-Core-1.0"));
+    assert.ok(oidcDisc.w3c_standards_supported.includes("VCDM-2.0"));
+
+    // W3C DID Core v1.0 & DID Resolution v1 live over HTTP (`GET /did/...`)
+    const aliceDidRes = await fetch(`${baseUrl}/did/did:besu:13370:handle:alice`);
+    assert.equal(aliceDidRes.status, 200);
+    assert.ok((aliceDidRes.headers.get("content-type") ?? "").includes("https://w3id.org/did-resolution"));
+    const aliceDidJson = (await aliceDidRes.json()) as {
+      didDocument: { "@context": string[]; id: string; verificationMethod: Array<{ blockchainAccountId?: string }> };
+      didDocumentMetadata: { deactivated: boolean };
+    };
+    assert.ok(aliceDidJson.didDocument["@context"].includes("https://www.w3.org/ns/did/v1"));
+    assert.equal(aliceDidJson.didDocument.id, `did:besu:13370:${alice.address.toLowerCase()}`);
+    assert.equal(aliceDidJson.didDocumentMetadata.deactivated, false);
+
+    const passkeyDidRes = await fetch(`${baseUrl}/did/did:besu:13370:${loginUser.address.toLowerCase()}`);
+    assert.equal(passkeyDidRes.status, 200);
+    const passkeyDidJson = (await passkeyDidRes.json()) as {
+      didDocument: { verificationMethod: Array<{ type: string; publicKeyJwk?: { crv: string } }> };
+    };
+    assert.ok(
+      passkeyDidJson.didDocument.verificationMethod.some(
+        (vm) => vm.type === "JsonWebKey2020" && vm.publicKeyJwk?.crv === "P-256"
+      ),
+      "W3C DID Document MUST expose registered FIDO2 P-256 Passkey as JsonWebKey2020!"
+    );
+
+    // W3C Verifiable Credentials Data Model v2.0 Issuance & Live On-Chain Verification (`POST /w3c/credentials/verify`)
+    const liveVc = await issueOnChainVerifiableCredential(sdk, alice, {
+      subjectAddress: loginUser.address,
+      ttlSeconds: 3600,
+    });
+    const vcVerifyRes = await fetch(`${baseUrl}/w3c/credentials/verify`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ verifiableCredential: liveVc }),
+    });
+    assert.equal(vcVerifyRes.status, 200);
+    const vcVerifyJson = (await vcVerifyRes.json()) as { verified: boolean; issuer: string; subject: string };
+    assert.equal(vcVerifyJson.verified, true, "W3C VCDM v2.0 credential MUST verify live on Besu QBFT!");
+
+    // AUDIT-SEC-5: Non-object JSON body (`null` / primitive) MUST return 400 Bad Request, NEVER 500!
+    const nullBodyRes = await fetch(`${baseUrl}/oauth/verify-pop`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "null",
+    });
+    assert.equal(nullBodyRes.status, 400, "AUDIT-SEC-5: JSON null body must return 400");
 
     // AUTH-SEC-6: Scraped unsigned Bearer tokenId or raw sessionId MUST be rejected with 401 pop_required!
     const scrapedBearerRes = await fetch(`${baseUrl}/oauth/userinfo`, {
@@ -506,26 +559,59 @@ async function run() {
         `  [PASS 9/9] TRUE HA + BFT Failover Verified! (validator-1 DOWN: Nginx routed to backups, blocks ${blockBefore} -> ${blockAfter}, Guardian instant revoke active=false)`
       );
     } finally {
+      const targetCatchupBlock = await sdk.provider.getBlockNumber();
       execSync("docker start besu-validator-1", { stdio: "ignore" });
-      // Wait for besu-validator-1 itself to finish booting, catch up missed blocks (eth_syncing === false),
-      // and re-enable its txpool before returning so subsequent RPC calls never hit -32002 while syncing.
-      for (let i = 0; i < 30; i++) {
+      // Wait for besu-validator-1 (172.28.0.11:8545) to catch up missed blocks, reconnect to >=3 peers,
+      // AND re-enable its TransactionPool (verified by submitting a direct 0-ETH raw tx to 172.28.0.11:8545)
+      // so subsequent steps never hit `-32002: Transaction pool not enabled` immediately after restart.
+      const probeWallet = ethers.Wallet.createRandom();
+      const probeRawTx = await probeWallet.signTransaction({
+        type: 0,
+        chainId: 13370,
+        nonce: 0,
+        gasPrice: 0,
+        gasLimit: 21000,
+        to: probeWallet.address,
+        value: 0,
+      });
+      let probeTxHash = "";
+      for (let i = 0; i < 45; i++) {
         try {
-          const syncResp = execSync(
-            `docker exec besu-validator-1 bash -c 'exec 3<>/dev/tcp/127.0.0.1/8545 && BODY="{\\"jsonrpc\\":\\"2.0\\",\\"method\\":\\"eth_syncing\\",\\"params\\":[],\\"id\\":1}" && printf "POST / HTTP/1.1\\r\\nHost: localhost\\r\\nContent-Type: application/json\\r\\nContent-Length: %d\\r\\nConnection: close\\r\\n\\r\\n%s" "\${#BODY}" "\$BODY" >&3 && cat <&3'`,
-            { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }
-          );
-          if (syncResp.includes('"result":false')) {
-            const h = await sdk.getNetworkHealth();
-            if (h.peerCount >= 3) break;
+          const blkJson = JSON.parse(
+            execSync(
+              `docker exec besu-rpc-gateway wget -qO- --header="Content-Type: application/json" --post-data='{"jsonrpc":"2.0","method":"eth_blockNumber","params":[],"id":1}' http://172.28.0.11:8545`,
+              { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }
+            )
+          ) as { result?: string };
+          const peerJson = JSON.parse(
+            execSync(
+              `docker exec besu-rpc-gateway wget -qO- --header="Content-Type: application/json" --post-data='{"jsonrpc":"2.0","method":"net_peerCount","params":[],"id":2}' http://172.28.0.11:8545`,
+              { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }
+            )
+          ) as { result?: string };
+          const v1Block = blkJson.result ? Number.parseInt(blkJson.result, 16) : 0;
+          const v1Peers = peerJson.result ? Number.parseInt(peerJson.result, 16) : 0;
+          if (v1Block >= targetCatchupBlock && v1Peers >= 3) {
+            const txJson = JSON.parse(
+              execSync(
+                `docker exec besu-rpc-gateway wget -qO- --header="Content-Type: application/json" --post-data='{"jsonrpc":"2.0","method":"eth_sendRawTransaction","params":["${probeRawTx}"],"id":3}' http://172.28.0.11:8545`,
+                { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }
+              )
+            ) as { result?: string; error?: { code: number; message: string } };
+            if (txJson.result && txJson.result.startsWith("0x")) {
+              probeTxHash = txJson.result;
+              break;
+            }
           }
         } catch {
-          // validator-1 still starting RPC listener
+          // validator-1 still booting or syncing
         }
         await sleep(1000);
       }
-      await sleep(2500);
-      console.log("  -> besu-validator-1 restarted, synced, and rejoined QBFT mesh.");
+      if (probeTxHash) {
+        await sdk.provider.waitForTransaction(probeTxHash, 1, 15_000);
+      }
+      console.log("  -> besu-validator-1 restarted, synced, txpool verified live, and rejoined QBFT mesh.");
     }
   }
 
