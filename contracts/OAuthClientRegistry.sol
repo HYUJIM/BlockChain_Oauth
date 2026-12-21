@@ -111,11 +111,7 @@ contract OAuthClientRegistry is Initializable, AccessControlUpgradeable, UUPSUpg
 
         bytes32[] memory uriHashes = new bytes32[](uriCount);
         for (uint256 i = 0; i < uriCount; ) {
-            uint256 uriLen = bytes(params.redirectUris[i]).length;
-            if (uriLen == 0) revert OAuthErrors.InvalidRequest("empty_redirect_uri");
-            if (uriLen > OAuthConstants.MAX_URI_LENGTH) {
-                revert OAuthErrors.LimitExceeded("redirect_uri", OAuthConstants.MAX_URI_LENGTH);
-            }
+            _validateRedirectUri(params.redirectUris[i]);
             bytes32 uriHash = keccak256(bytes(params.redirectUris[i]));
             if (_redirectUriAllowed[clientId][uriHash]) {
                 revert OAuthErrors.InvalidRequest("duplicate_redirect_uri");
@@ -229,11 +225,7 @@ contract OAuthClientRegistry is Initializable, AccessControlUpgradeable, UUPSUpg
 
         bytes32[] memory newHashes = new bytes32[](newLen);
         for (uint256 i = 0; i < newLen; ) {
-            uint256 uriLen = bytes(redirectUris[i]).length;
-            if (uriLen == 0) revert OAuthErrors.InvalidRequest("empty_redirect_uri");
-            if (uriLen > OAuthConstants.MAX_URI_LENGTH) {
-                revert OAuthErrors.LimitExceeded("redirect_uri", OAuthConstants.MAX_URI_LENGTH);
-            }
+            _validateRedirectUri(redirectUris[i]);
             bytes32 uriHash = keccak256(bytes(redirectUris[i]));
             if (_redirectUriAllowed[clientId][uriHash]) {
                 revert OAuthErrors.InvalidRequest("duplicate_redirect_uri");
@@ -301,6 +293,35 @@ contract OAuthClientRegistry is Initializable, AccessControlUpgradeable, UUPSUpg
         if (client.createdAt == 0) revert OAuthErrors.InvalidClient(clientId);
         if (msg.sender != client.owner && !hasRole(CLIENT_ADMIN_ROLE, msg.sender)) {
             revert OAuthErrors.UnauthorizedCaller(msg.sender);
+        }
+    }
+
+    /**
+     * @dev AUDIT-SEC-3 (RFC 6749 §3.1.2 & OAuth 2.1 / RFC 8252):
+     *      - Enforces HTTPS scheme (or explicit loopback `http://localhost` / `http://127.0.0.1`)
+     *      - Rejects URL fragments (`#`) and ASCII control/whitespace characters (`<= 0x20` or `>= 0x7f`)
+     */
+    function _validateRedirectUri(string calldata uri) internal pure {
+        bytes calldata raw = bytes(uri);
+        uint256 len = raw.length;
+        if (len == 0) revert OAuthErrors.InvalidRequest("empty_redirect_uri");
+        if (len > OAuthConstants.MAX_URI_LENGTH) {
+            revert OAuthErrors.LimitExceeded("redirect_uri", OAuthConstants.MAX_URI_LENGTH);
+        }
+
+        bool validScheme = (len > 8 && keccak256(raw[0:8]) == keccak256("https://")) ||
+            (len >= 16 && keccak256(raw[0:16]) == keccak256("http://localhost")) ||
+            (len >= 16 && keccak256(raw[0:16]) == keccak256("http://127.0.0.1"));
+        if (!validScheme) {
+            revert OAuthErrors.InvalidRequest("redirect_uri_must_use_https_or_loopback");
+        }
+
+        for (uint256 i = 0; i < len; ) {
+            bytes1 c = raw[i];
+            if (c <= 0x20 || c >= 0x7f || c == 0x23) {
+                revert OAuthErrors.InvalidRequest("invalid_redirect_uri_char_or_fragment");
+            }
+            unchecked { ++i; }
         }
     }
 

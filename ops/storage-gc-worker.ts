@@ -20,6 +20,14 @@ const ONCE_MODE = process.argv.includes("--once");
 const INTERVAL_SEC = Number(process.env.GC_INTERVAL_SECONDS ?? "30");
 const BATCH_SIZE = 50;
 
+// PERF-OPT-2: Incremental block cursor + active in-memory pending trackers (eliminates O(genesis..head) full rescans)
+let lastScannedBlock = -1;
+const pendingAuthCodes = new Set<string>();
+const pendingDeviceCodes = new Set<string>();
+const pendingCommits = new Map<string, number>();
+const pendingTokens = new Set<string>();
+const pendingSessions = new Set<string>();
+
 function chunk<T>(arr: T[], size: number): T[][] {
   const out: T[][] = [];
   for (let i = 0; i < arr.length; i += size) out.push(arr.slice(i, i + size));
@@ -47,119 +55,143 @@ async function runGcSweep(sdk: OnChainOAuthClient, prunerWallet: ethers.HDNodeWa
   const latestBlock = await sdk.provider.getBlock("latest");
   const nowTs = latestBlock?.timestamp ?? Math.floor(Date.now() / 1000);
   const toBlock = latestBlock?.number ?? 0;
+  const fromBlock = lastScannedBlock + 1;
 
-  const [authLogs, deviceLogs, commitLogs, tokenLogs, sessionLogs] = await Promise.all([
-    getLogsChunked(
-      sdk.provider,
-      sdk.manifest.contracts.OAuthAuthorizationServer,
-      [sdk.authServer.interface.getEvent("AuthorizationCodeIssued")!.topicHash],
-      0,
-      toBlock
-    ),
-    getLogsChunked(
-      sdk.provider,
-      sdk.manifest.contracts.OAuthAuthorizationServer,
-      [sdk.authServer.interface.getEvent("DeviceCodeRequested")!.topicHash],
-      0,
-      toBlock
-    ),
-    getLogsChunked(
-      sdk.provider,
-      sdk.manifest.contracts.OAuthAuthorizationServer,
-      [sdk.authServer.interface.getEvent("DeviceDecisionCommitted")!.topicHash],
-      0,
-      toBlock
-    ),
-    getLogsChunked(
-      sdk.provider,
-      sdk.manifest.contracts.OAuthTokenManager,
-      [sdk.tokenManager.interface.getEvent("TokenIssued")!.topicHash],
-      0,
-      toBlock
-    ),
-    getLogsChunked(
-      sdk.provider,
-      sdk.manifest.contracts.OnChainSessionManager,
-      [sdk.sessionManager.interface.getEvent("SessionCreated")!.topicHash],
-      0,
-      toBlock
-    ),
-  ]);
+  if (fromBlock <= toBlock) {
+    const [authLogs, deviceLogs, commitLogs, tokenLogs, sessionLogs] = await Promise.all([
+      getLogsChunked(
+        sdk.provider,
+        sdk.manifest.contracts.OAuthAuthorizationServer,
+        [sdk.authServer.interface.getEvent("AuthorizationCodeIssued")!.topicHash],
+        fromBlock,
+        toBlock
+      ),
+      getLogsChunked(
+        sdk.provider,
+        sdk.manifest.contracts.OAuthAuthorizationServer,
+        [sdk.authServer.interface.getEvent("DeviceCodeRequested")!.topicHash],
+        fromBlock,
+        toBlock
+      ),
+      getLogsChunked(
+        sdk.provider,
+        sdk.manifest.contracts.OAuthAuthorizationServer,
+        [sdk.authServer.interface.getEvent("DeviceDecisionCommitted")!.topicHash],
+        fromBlock,
+        toBlock
+      ),
+      getLogsChunked(
+        sdk.provider,
+        sdk.manifest.contracts.OAuthTokenManager,
+        [sdk.tokenManager.interface.getEvent("TokenIssued")!.topicHash],
+        fromBlock,
+        toBlock
+      ),
+      getLogsChunked(
+        sdk.provider,
+        sdk.manifest.contracts.OnChainSessionManager,
+        [sdk.sessionManager.interface.getEvent("SessionCreated")!.topicHash],
+        fromBlock,
+        toBlock
+      ),
+    ]);
 
-  // Identify prunable Auth Codes (used OR expired)
+    for (const log of authLogs) {
+      const parsed = sdk.authServer.interface.parseLog(log);
+      if (parsed) pendingAuthCodes.add(parsed.args.authCodeId);
+    }
+    for (const log of deviceLogs) {
+      const parsed = sdk.authServer.interface.parseLog(log);
+      if (parsed) pendingDeviceCodes.add(parsed.args.deviceCode);
+    }
+    for (const log of commitLogs) {
+      const parsed = sdk.authServer.interface.parseLog(log);
+      if (parsed) pendingCommits.set(parsed.args.commitment, Number(parsed.args.commitBlock));
+    }
+    for (const log of tokenLogs) {
+      const parsed = sdk.tokenManager.interface.parseLog(log);
+      if (parsed) pendingTokens.add(parsed.args.tokenId);
+    }
+    for (const log of sessionLogs) {
+      const parsed = sdk.sessionManager.interface.parseLog(log);
+      if (parsed) pendingSessions.add(parsed.args.sessionId);
+    }
+    lastScannedBlock = toBlock;
+  }
+
+  // Evaluate pending candidates concurrently in micro-batched groups
   const prunableAuthCodes: string[] = [];
-  for (const log of authLogs) {
-    const parsed = sdk.authServer.interface.parseLog(log);
-    if (!parsed) continue;
-    const authCodeId: string = parsed.args.authCodeId;
-    try {
-      const code = await sdk.authServer.getAuthorizationCode(authCodeId);
-      if (code.used || nowTs > Number(code.expiresAt)) {
-        prunableAuthCodes.push(authCodeId);
+  await Promise.all(
+    Array.from(pendingAuthCodes).map(async (authCodeId) => {
+      try {
+        const code = await sdk.authServer.getAuthorizationCode(authCodeId);
+        if (code.used || nowTs > Number(code.expiresAt)) {
+          prunableAuthCodes.push(authCodeId);
+          pendingAuthCodes.delete(authCodeId);
+        }
+      } catch {
+        pendingAuthCodes.delete(authCodeId);
       }
-    } catch {
-      // Already pruned (NotFound)
-    }
-  }
+    })
+  );
 
-  // Identify prunable Device Codes (CONSUMED=4, DENIED=3, OR expired)
   const prunableDeviceCodes: string[] = [];
-  for (const log of deviceLogs) {
-    const parsed = sdk.authServer.interface.parseLog(log);
-    if (!parsed) continue;
-    const deviceCode: string = parsed.args.deviceCode;
-    try {
-      const rec = await sdk.authServer.getDeviceAuthorization(deviceCode);
-      const status = Number(rec.status);
-      if (status === 3 || status === 4 || nowTs > Number(rec.expiresAt)) {
-        prunableDeviceCodes.push(deviceCode);
+  await Promise.all(
+    Array.from(pendingDeviceCodes).map(async (deviceCode) => {
+      try {
+        const rec = await sdk.authServer.getDeviceAuthorization(deviceCode);
+        const status = Number(rec.status);
+        if (status === 3 || status === 4 || nowTs > Number(rec.expiresAt)) {
+          prunableDeviceCodes.push(deviceCode);
+          pendingDeviceCodes.delete(deviceCode);
+        }
+      } catch {
+        pendingDeviceCodes.delete(deviceCode);
       }
-    } catch {
-      // Already pruned (NotFound)
-    }
-  }
+    })
+  );
 
-  // Identify prunable Tokens (expired OR revoked ACCESS OR revoked family)
   const prunableTokens: string[] = [];
-  for (const log of tokenLogs) {
-    const parsed = sdk.tokenManager.interface.parseLog(log);
-    if (!parsed) continue;
-    const tokenId: string = parsed.args.tokenId;
-    const info = await sdk.tokenManager.introspect(tokenId);
-    if (info.tokenId === ethers.ZeroHash) continue; // Already pruned
-    const isExpired = Number(info.expiresAt) <= nowTs;
-    const isAccess = Number(info.tokenType) === 0;
-    const isFamilyDead: boolean = await sdk.tokenManager.isFamilyRevoked(info.familyId);
-    if ((isAccess && (!info.active || isExpired || info.revoked || isFamilyDead)) || (!isAccess && (isExpired || isFamilyDead))) {
-      prunableTokens.push(tokenId);
-    }
-  }
+  await Promise.all(
+    Array.from(pendingTokens).map(async (tokenId) => {
+      const info = await sdk.tokenManager.introspect(tokenId);
+      if (info.tokenId === ethers.ZeroHash) {
+        pendingTokens.delete(tokenId);
+        return;
+      }
+      const isExpired = Number(info.expiresAt) <= nowTs;
+      const isAccess = Number(info.tokenType) === 0;
+      const isFamilyDead: boolean = await sdk.tokenManager.isFamilyRevoked(info.familyId);
+      if ((isAccess && (!info.active || isExpired || info.revoked || isFamilyDead)) || (!isAccess && (isExpired || isFamilyDead))) {
+        prunableTokens.push(tokenId);
+        pendingTokens.delete(tokenId);
+      }
+    })
+  );
 
   const prunableCommits: string[] = [];
-  for (const log of commitLogs) {
-    const parsed = sdk.authServer.interface.parseLog(log);
-    if (!parsed) continue;
-    if (toBlock > Number(parsed.args.commitBlock) + 100) {
-      prunableCommits.push(parsed.args.commitment);
+  for (const [commitment, commitBlock] of pendingCommits.entries()) {
+    if (toBlock > commitBlock + 100) {
+      prunableCommits.push(commitment);
+      pendingCommits.delete(commitment);
     }
   }
 
-  // Identify prunable Login Sessions (expired, revoked, OR epoch-invalidated via global logout/recovery)
   const prunableSessions: string[] = [];
-  for (const log of sessionLogs) {
-    const parsed = sdk.sessionManager.interface.parseLog(log);
-    if (!parsed) continue;
-    const sessionId: string = parsed.args.sessionId;
-    try {
-      const s = await sdk.sessionManager.getSession(sessionId);
-      const currentEpoch = Number(await sdk.sessionManager.getSessionEpoch(s.identityId));
-      if (s.revoked || nowTs >= Number(s.expiresAt) || Number(s.epoch) < currentEpoch) {
-        prunableSessions.push(sessionId);
+  await Promise.all(
+    Array.from(pendingSessions).map(async (sessionId) => {
+      try {
+        const s = await sdk.sessionManager.getSession(sessionId);
+        const currentEpoch = Number(await sdk.sessionManager.getSessionEpoch(s.identityId));
+        if (s.revoked || nowTs >= Number(s.expiresAt) || Number(s.epoch) < currentEpoch) {
+          prunableSessions.push(sessionId);
+          pendingSessions.delete(sessionId);
+        }
+      } catch {
+        pendingSessions.delete(sessionId);
       }
-    } catch {
-      // Already pruned (SessionNotFound)
-    }
-  }
+    })
+  );
 
   let totalPruned = 0;
 

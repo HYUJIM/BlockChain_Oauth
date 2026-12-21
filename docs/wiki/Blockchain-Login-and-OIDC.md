@@ -4,12 +4,19 @@ BlockChain OAuth provides a complete **passwordless, serverless blockchain login
 
 ---
 
-## Identity Model & W3C DIDs
+## Identity Model, W3C DID Core v1.0 & W3C Verifiable Credentials v2.0
 
 Every registered user receives:
 - A deterministic `bytes32 identityId`
 - A unique lowercase handle (`3–32` chars, `[a-z0-9._-]`, reserved handles like `admin`, `root`, `system`, `security` blocked from self-registration via `AUTH-SEC-1`)
-- A **W3C Decentralized Identifier**: `did:besu:13370:<lowercase_evm_address>`
+- A **W3C Decentralized Identifier (DID Core v1.0)** resolvable in 3 forms via `resolveDidDocument()` (`sdk/src/w3c.ts`) and `GET /did/<did>` on both TS and Rust HTTP gateways (`Content-Type: application/ld+json; profile="https://w3id.org/did-resolution"`):
+  - `did:besu:13370:0x<address>` (Canonical EVM Controller DID + `did:pkh:eip155:13370:...` & **CAIP-10** `blockchainAccountId`)
+  - `did:besu:13370:handle:<handle>` (Human-readable handle resolution)
+  - `did:besu:13370:id:0x<bytes32>` (Immutable identity record ID resolution)
+  - Includes live **RFC 7517 `JsonWebKey2020` (`kty: "EC", crv: "P-256"`)** entries for all active FIDO2 Passkeys, service endpoints, and W3C DID Core §7.1.2 `didDocumentMetadata.deactivated: true` upon account freeze or GDPR deactivation.
+- **W3C Verifiable Credentials Data Model v2.0 (`https://www.w3.org/ns/credentials/v2`)**:
+  - `issueOnChainVerifiableCredential()` mints EIP-712 signed JSON-LD credentials (`EthereumEip712Signature2021`) anchored to `OnChainIdentityRegistryStatus2026`.
+  - `verifyOnChainVerifiableCredential()` and `POST /w3c/credentials/verify` verify JSON-LD context, validity window (`validFrom` / `validUntil`), EIP-712 issuer proof, and **live zero-gas on-chain revocation/freeze status** (`isOwnerUsableForIssuedAt`) for both issuer and subject.
 - **Bitmask RBAC Roles** (`ROLE_USER = 1 << 0`, `ROLE_OPERATOR = 1 << 1`, `ROLE_AUDITOR = 1 << 2`, `ROLE_ADMIN = 1 << 3`, extensible up to 256 roles) evaluated live with zero gas on every session check
 - **Zero-PII Metadata**: Only `bytes32 metadataHash` and an encrypted off-chain URI pointer (`ipfs://...` or `https://...`) are stored on-chain
 - **Production Registration Policy**: `openIdentityRegistration` defaults to `false` when `DEPLOY_MODE=prod` (preventing zero-gas handle squatting; admins provision identities via `provisionIdentity`).
@@ -22,7 +29,7 @@ Every registered user receives:
 |---|---|---|---|---|
 | **1A. Direct Wallet** | `loginWithWallet` | Direct `msg.sender` secp256k1 tx | `urn:besu:acr:aal1:wallet` | `["wallet_eip712"]` |
 | **1B. SIWE / EIP-712** | `loginWithSignature` | Off-chain EIP-712 / ERC-1271 signature (0-ETH relayer compatible) | `urn:besu:acr:aal1:wallet` | `["wallet_eip712"]` |
-| **2. WebAuthn Passkey** | `loginWithPasskey` | Real FIDO2/WebAuthn `secp256r1` (P-256) assertion verified via OpenZeppelin `WebAuthn.sol` + EIP-7951 `0x100` precompile (`rpIdHash`, `UV=1`, low-`s`, 0-ETH relayer compatible) | `urn:besu:acr:aal2:passkey` | `["webauthn_p256"]` |
+| **2. WebAuthn Passkey** | `loginWithPasskey` | Real W3C WebAuthn Level 3 §7.2 `secp256r1` (P-256) assertion verified via OpenZeppelin `WebAuthn.sol` + EIP-7951 `0x100` precompile (`rpIdHash`, `UV=1`, `crossOrigin:false`, HTTPS/loopback `origin`, low-`s`, 0-ETH relayer compatible) | `urn:besu:acr:aal2:passkey` | `["webauthn_p256"]` |
 | **3. Dual-Factor MFA** | `loginWithMfa` | **Both** Wallet EIP-712/ERC-1271 signature **AND** WebAuthn P-256 Passkey over the same typed digest | `urn:besu:acr:aal3:mfa` | `["mfa_wallet_passkey"]` |
 | **OAuth 2.0 OIDC Bridge** | `verifyOAuthPopAndGetOidcClaims` | Sender-constrained OAuth 2.0 Access Token (`openid` scope) + EIP-712 DPoP signature | `urn:besu:acr:aal2:oauth-dpop` | `["oauth_dpop"]` |
 

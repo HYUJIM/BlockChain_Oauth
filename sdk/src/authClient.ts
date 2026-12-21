@@ -98,6 +98,7 @@ export function buildWebAuthnAssertion(
   options?: {
     rpIdOverride?: string;
     origin?: string;
+    crossOrigin?: boolean;
     flags?: number; // default 0x05 = UP (0x01) | UV (0x04)
     signCount?: number;
     corruptHighS?: boolean;
@@ -105,6 +106,7 @@ export function buildWebAuthnAssertion(
 ): WebAuthnAuthStruct {
   const rpId = options?.rpIdOverride ?? passkey.rpId;
   const origin = options?.origin ?? `https://${rpId}`;
+  const crossOrigin = options?.crossOrigin ?? false;
   const flags = options?.flags ?? 0x05; // UP | UV
   const signCount = options?.signCount ?? 1;
 
@@ -120,7 +122,7 @@ export function buildWebAuthnAssertion(
     type: "webauthn.get",
     challenge: challengeB64Url,
     origin,
-    crossOrigin: false,
+    crossOrigin,
   });
 
   const typeIndex = clientDataJSON.indexOf('"type":"webauthn.get"');

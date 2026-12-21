@@ -201,8 +201,11 @@ export class OnChainOAuthClient {
   constructor(manifest?: DeploymentManifest, rpcUrlOverride?: string) {
     this.manifest = manifest ?? loadDeploymentManifest();
     const rpcUrl = rpcUrlOverride ?? process.env.BESU_RPC_URL ?? this.manifest.network.rpcUrl;
+    // PERF-OPT-3: Enable native ethers v6 JSON-RPC micro-batching (<= 32 calls within 2ms stall window)
     this.provider = new JsonRpcProvider(rpcUrl, this.manifest.network.chainId, {
       staticNetwork: true,
+      batchMaxCount: 32,
+      batchStallTime: 2,
     });
     this.multisig = new Contract(
       this.manifest.governance.OAuthMultisig,

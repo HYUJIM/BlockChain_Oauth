@@ -1,8 +1,8 @@
-use alloy_primitives::{Address, B256};
-use alloy_sol_types::SolCall;
+use alloy_primitives::{keccak256, Address, B256, U256};
+use alloy_sol_types::{SolCall, SolValue};
 use axum::{
     body::Bytes as AxumBytes,
-    extract::State,
+    extract::{Path as AxumPath, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -13,24 +13,33 @@ use blockchain_oauth_rust_services::{
     format_did, keccak256_str, load_manifest, parse_address, parse_b256, parse_bytes4,
     parse_hex_bytes, parse_u256_value, parse_u64_value, resolve_rpc_urls,
     spawn_ws_new_heads_watcher, DeploymentManifest, IOAuthAuthorizationServerView,
-    IOAuthTokenManagerView, IOnChainSessionManagerView, OidcClaims, PopAssertion, RpcClient,
-    SessionPopAssertion,
+    IOAuthTokenManagerView, IOnChainIdentityRegistryView, IOnChainSessionManagerView, OidcClaims,
+    PopAssertion, RpcClient, SessionPopAssertion,
 };
 use dashmap::DashMap;
+use futures_util::future::join_all;
+use k256::ecdsa::{RecoveryId, Signature, VerifyingKey};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::OnceCell;
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::timeout::TimeoutLayer;
+
+type SingleflightCell = Arc<OnceCell<Result<(StatusCode, AxumBytes), String>>>;
+
+const W3C_DID_RESOLUTION_CT: &str =
+    "application/ld+json; profile=\"https://w3id.org/did-resolution\"; charset=utf-8";
 
 struct AppState {
     rpc: RpcClient,
     manifest: DeploymentManifest,
     auth_server: Address,
     token_manager: Address,
+    identity_registry: Address,
     session_manager: Address,
     scope_names_by_hash: HashMap<String, String>,
     base_url: String,
@@ -38,52 +47,85 @@ struct AppState {
     cache_enabled: bool,
     ws_enabled: bool,
     current_block: Arc<AtomicU64>,
-    // Zero-stale block-tagged response cache for deterministic public reads ONLY
-    // (RUST-SEC-1: NEVER caches PoP endpoints to eliminate cache-eviction DoS & stale nonce windows!)
-    block_cache: Arc<DashMap<String, Arc<String>>>,
+    // PERF-OPT-1: Zero-copy refcounted `AxumBytes` cache + Singleflight stampede coalescer
+    // (RUST-SEC-1: NEVER caches PoP endpoints!)
+    block_cache: Arc<DashMap<String, AxumBytes>>,
+    inflight_cache: Arc<DashMap<String, SingleflightCell>>,
     ws_heads_total: Arc<AtomicU64>,
     requests_total: AtomicU64,
     cache_hits_total: AtomicU64,
     cache_misses_total: AtomicU64,
+    singleflight_coalesced_total: AtomicU64,
     pop_direct_total: AtomicU64,
 }
 
 impl AppState {
-    async fn cached_json<F, Fut>(&self, cache_key: &str, compute: F) -> Result<(StatusCode, String), String>
+    async fn cached_json<F, Fut>(
+        &self,
+        cache_key: &str,
+        compute: F,
+    ) -> Result<(StatusCode, AxumBytes), String>
     where
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<(StatusCode, Value), String>>,
     {
-        if self.cache_enabled {
-            let blk = self.current_block.load(Ordering::Relaxed);
-            let full_key = format!("{blk}:{cache_key}");
-            if let Some(hit) = self.block_cache.get(&full_key) {
-                self.cache_hits_total.fetch_add(1, Ordering::Relaxed);
-                return Ok((StatusCode::OK, hit.as_ref().clone()));
-            }
+        if !self.cache_enabled {
             self.cache_misses_total.fetch_add(1, Ordering::Relaxed);
             let (status, val) = compute().await?;
-            let serialized = serde_json::to_string(&val).map_err(|e| e.to_string())?;
-            if status == StatusCode::OK {
-                if self.block_cache.len() > 10_000 {
-                    self.block_cache.clear();
-                }
-                self.block_cache.insert(full_key, Arc::new(serialized.clone()));
-            }
-            Ok((status, serialized))
-        } else {
-            self.cache_misses_total.fetch_add(1, Ordering::Relaxed);
-            let (status, val) = compute().await?;
-            let serialized = serde_json::to_string(&val).map_err(|e| e.to_string())?;
-            Ok((status, serialized))
+            let bytes = serde_json::to_vec(&val).map_err(|e| e.to_string())?;
+            return Ok((status, AxumBytes::from(bytes)));
         }
+
+        let blk = self.current_block.load(Ordering::Relaxed);
+        let full_key = format!("{blk}:{cache_key}");
+
+        // Fast path: zero-allocation `AxumBytes` clone (atomic refcount bump only)
+        if let Some(hit) = self.block_cache.get(&full_key) {
+            self.cache_hits_total.fetch_add(1, Ordering::Relaxed);
+            return Ok((StatusCode::OK, hit.value().clone()));
+        }
+
+        // Singleflight stampede protection: coalesce concurrent misses for the same block+key into 1 eth_call
+        let mut is_leader = false;
+        let cell = self
+            .inflight_cache
+            .entry(full_key.clone())
+            .or_insert_with(|| {
+                is_leader = true;
+                Arc::new(OnceCell::new())
+            })
+            .clone();
+
+        if !is_leader {
+            self.singleflight_coalesced_total.fetch_add(1, Ordering::Relaxed);
+        }
+
+        let res = cell
+            .get_or_init(|| async {
+                self.cache_misses_total.fetch_add(1, Ordering::Relaxed);
+                let (status, val) = compute().await?;
+                let vec = serde_json::to_vec(&val).map_err(|e| e.to_string())?;
+                let bytes = AxumBytes::from(vec);
+                if status == StatusCode::OK {
+                    if self.block_cache.len() > 10_000 {
+                        self.block_cache.clear();
+                    }
+                    self.block_cache.insert(full_key.clone(), bytes.clone());
+                }
+                Ok((status, bytes))
+            })
+            .await
+            .clone();
+
+        self.inflight_cache.remove(&full_key);
+        res
     }
 }
 
-fn json_response(status: StatusCode, body: String) -> Response {
+fn bytes_response(status: StatusCode, body: AxumBytes, content_type: &'static str) -> Response {
     let mut res = (status, body).into_response();
     let h = res.headers_mut();
-    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json; charset=utf-8"));
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     h.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
     h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
@@ -92,8 +134,13 @@ fn json_response(status: StatusCode, body: String) -> Response {
     res
 }
 
+fn json_bytes_response(status: StatusCode, body: AxumBytes) -> Response {
+    bytes_response(status, body, "application/json; charset=utf-8")
+}
+
 fn json_val(status: StatusCode, val: Value) -> Response {
-    json_response(status, val.to_string())
+    let bytes = serde_json::to_vec(&val).unwrap_or_else(|_| b"{}".to_vec());
+    json_bytes_response(status, AxumBytes::from(bytes))
 }
 
 fn err_json(status: StatusCode, code: &str, desc: impl Into<String>) -> Response {
@@ -101,6 +148,112 @@ fn err_json(status: StatusCode, code: &str, desc: impl Into<String>) -> Response
         status,
         json!({ "error": code, "error_description": desc.into() }),
     )
+}
+
+// Pure-Rust Howard Hinnant civil calendar UTC ISO-8601 formatter & parser (zero external date crates)
+fn unix_to_iso8601(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let sec = rem % 60;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}.000Z")
+}
+
+fn iso8601_to_unix(iso: &str) -> Option<u64> {
+    let s = iso.trim().strip_suffix('Z')?;
+    let (date_part, time_part) = s.split_once('T')?;
+    let mut d_it = date_part.split('-');
+    let year: i64 = d_it.next()?.parse().ok()?;
+    let month: i64 = d_it.next()?.parse().ok()?;
+    let day: i64 = d_it.next()?.parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let time_no_frac = time_part.split('.').next()?;
+    let mut t_it = time_no_frac.split(':');
+    let hour: u64 = t_it.next()?.parse().ok()?;
+    let min: u64 = t_it.next()?.parse().ok()?;
+    let sec: u64 = t_it.next()?.parse().ok()?;
+    if hour > 23 || min > 59 || sec > 59 {
+        return None;
+    }
+
+    let y = year - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let mp = (if month > 2 { month - 3 } else { month + 9 }) as u64;
+    let doy = (153 * mp + 2) / 5 + (day as u64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + (doe as i64) - 719_468;
+    if days < 0 {
+        return None;
+    }
+    Some((days as u64) * 86_400 + hour * 3600 + min * 60 + sec)
+}
+
+enum ParsedDid {
+    Address(Address),
+    Handle(String),
+    IdentityId(B256),
+}
+
+fn parse_besu_did(raw_did: &str, expected_chain_id: u64) -> Result<ParsedDid, (&'static str, String)> {
+    let trimmed = raw_did.trim();
+    if !trimmed.starts_with("did:") {
+        return Err(("invalidDid", "DID must start with 'did:'".to_string()));
+    }
+    let parts: Vec<&str> = trimmed.split(':').collect();
+    if parts.len() < 4 {
+        return Err(("invalidDid", "Malformed DID syntax".to_string()));
+    }
+    if parts[1] != "besu" {
+        return Err(("methodNotSupported", format!("Unsupported DID method 'did:{}'", parts[1])));
+    }
+    let cid: u64 = parts[2]
+        .parse()
+        .map_err(|_| ("invalidDid", "Invalid chainId in did:besu".to_string()))?;
+    if cid != expected_chain_id {
+        return Err(("notFound", format!("Chain ID mismatch: expected {expected_chain_id}, got {cid}")));
+    }
+
+    if parts.len() == 4 {
+        let addr_str = parts[3];
+        if addr_str.len() != 42 || !addr_str.starts_with("0x") {
+            return Err(("invalidDid", "Invalid 20-byte EVM address in did:besu".to_string()));
+        }
+        let addr = parse_address(addr_str).map_err(|e| ("invalidDid", e))?;
+        return Ok(ParsedDid::Address(addr));
+    }
+    if parts.len() == 5 && parts[3] == "handle" {
+        let h = parts[4];
+        let valid = (3..=32).contains(&h.len())
+            && !h.starts_with('.')
+            && !h.starts_with('-')
+            && !h.ends_with('.')
+            && !h.ends_with('-')
+            && h.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'.' || c == b'-' || c == b'_');
+        if !valid {
+            return Err(("invalidDid", "Invalid handle syntax in did:besu".to_string()));
+        }
+        return Ok(ParsedDid::Handle(h.to_string()));
+    }
+    if parts.len() == 5 && parts[3] == "id" {
+        let id = parse_b256(parts[4]).map_err(|e| ("invalidDid", e))?;
+        return Ok(ParsedDid::IdentityId(id));
+    }
+    Err(("invalidDid", "Unsupported did:besu identifier format".to_string()))
 }
 
 async fn handle_health(State(state): State<Arc<AppState>>) -> Response {
@@ -120,7 +273,7 @@ async fn handle_health(State(state): State<Arc<AppState>>) -> Response {
                     "status": if validators.len() >= 3 { "ok" } else { "degraded" },
                     "engine": "rust-axum-alloy",
                     "stateless": true,
-                    "cacheMode": if state.cache_enabled { "block-synced" } else { "off" },
+                    "cacheMode": if state.cache_enabled { "block-synced-singleflight" } else { "off" },
                     "wsSync": state.ws_enabled,
                     "wsHeadsReceived": state.ws_heads_total.load(Ordering::Relaxed),
                     "rpcEndpoints": state.rpc.endpoint_count(),
@@ -163,6 +316,15 @@ async fn handle_discovery(State(state): State<Arc<AppState>>) -> Response {
                     "introspection_endpoint": format!("{}/oauth/introspect", state.base_url),
                     "pop_verification_endpoint": format!("{}/oauth/verify-pop", state.base_url),
                     "session_verification_endpoint": format!("{}/auth/verify-session", state.base_url),
+                    "did_resolution_endpoint": format!("{}/did/", state.base_url),
+                    "verifiable_credential_verification_endpoint": format!("{}/w3c/credentials/verify", state.base_url),
+                    "w3c_standards_supported": [
+                        "DID-Core-1.0",
+                        "DID-Resolution-1.0",
+                        "VCDM-2.0",
+                        "WebAuthn-Level-3",
+                        "CAIP-10"
+                    ],
                     "grant_types_supported": [
                         "authorization_code",
                         "client_credentials",
@@ -190,9 +352,459 @@ async fn handle_discovery(State(state): State<Arc<AppState>>) -> Response {
         .await;
 
     match res {
-        Ok((status, body)) => json_response(status, body),
+        Ok((status, body)) => json_bytes_response(status, body),
         Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e),
     }
+}
+
+/// W3C DID Core v1.0 & DID Resolution v1 (`GET /did/{*did}`)
+async fn handle_resolve_did(
+    State(state): State<Arc<AppState>>,
+    AxumPath(raw_did): AxumPath<String>,
+) -> Response {
+    state.requests_total.fetch_add(1, Ordering::Relaxed);
+    let chain_id = state.manifest.network.chain_id;
+
+    let parsed = match parse_besu_did(&raw_did, chain_id) {
+        Ok(p) => p,
+        Err((code, msg)) => {
+            let status = if code == "notFound" {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            let body = serde_json::to_vec(&json!({
+                "@context": "https://w3id.org/did-resolution/v1",
+                "didDocument": null,
+                "didResolutionMetadata": { "error": code, "message": msg },
+                "didDocumentMetadata": {}
+            }))
+            .unwrap_or_default();
+            return bytes_response(status, AxumBytes::from(body), W3C_DID_RESOLUTION_CT);
+        }
+    };
+
+    let contexts = json!([
+        "https://www.w3.org/ns/did/v1",
+        "https://w3id.org/security/suites/jws-2020/v1",
+        "https://w3id.org/security/suites/secp256k1recovery-2020/v2"
+    ]);
+
+    let (identity_id, fallback_addr): (B256, Option<Address>) = match &parsed {
+        ParsedDid::Handle(h) => {
+            let call = IOnChainIdentityRegistryView::getIdentityIdByHandleCall { handle: h.clone() }.abi_encode();
+            match state.rpc.eth_call(state.identity_registry, &call).await {
+                Ok(raw) => {
+                    let id = IOnChainIdentityRegistryView::getIdentityIdByHandleCall::abi_decode_returns(&raw)
+                        .unwrap_or(B256::ZERO);
+                    if id == B256::ZERO {
+                        let body = serde_json::to_vec(&json!({
+                            "@context": "https://w3id.org/did-resolution/v1",
+                            "didDocument": null,
+                            "didResolutionMetadata": { "error": "notFound", "message": "Handle not registered" },
+                            "didDocumentMetadata": {}
+                        }))
+                        .unwrap_or_default();
+                        return bytes_response(StatusCode::NOT_FOUND, AxumBytes::from(body), W3C_DID_RESOLUTION_CT);
+                    }
+                    (id, None)
+                }
+                Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e),
+            }
+        }
+        ParsedDid::IdentityId(id) => (*id, None),
+        ParsedDid::Address(addr) => {
+            let call = IOnChainIdentityRegistryView::getIdentityIdByOwnerCall { owner: *addr }.abi_encode();
+            match state.rpc.eth_call(state.identity_registry, &call).await {
+                Ok(raw) => {
+                    let id = IOnChainIdentityRegistryView::getIdentityIdByOwnerCall::abi_decode_returns(&raw)
+                        .unwrap_or(B256::ZERO);
+                    (id, Some(*addr))
+                }
+                Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e),
+            }
+        }
+    };
+
+    if identity_id != B256::ZERO {
+        let id_call = IOnChainIdentityRegistryView::getIdentityCall { identityId: identity_id }.abi_encode();
+        let id_view = match state.rpc.eth_call(state.identity_registry, &id_call).await {
+            Ok(raw) => match IOnChainIdentityRegistryView::getIdentityCall::abi_decode_returns(&raw) {
+                Ok(v) => v,
+                Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e.to_string()),
+            },
+            Err(_) => {
+                let body = serde_json::to_vec(&json!({
+                    "@context": "https://w3id.org/did-resolution/v1",
+                    "didDocument": null,
+                    "didResolutionMetadata": { "error": "notFound", "message": "Identity ID not found" },
+                    "didDocumentMetadata": {}
+                }))
+                .unwrap_or_default();
+                return bytes_response(StatusCode::NOT_FOUND, AxumBytes::from(body), W3C_DID_RESOLUTION_CT);
+            }
+        };
+
+        let owner = id_view.owner;
+        let checksum_addr = owner.to_checksum(None);
+        let canonical_did = format_did(chain_id, owner);
+
+        if !id_view.active || id_view.frozen {
+            let doc_id = if matches!(parsed, ParsedDid::IdentityId(_)) {
+                raw_did.trim().to_string()
+            } else {
+                canonical_did
+            };
+            let body = serde_json::to_vec(&json!({
+                "@context": "https://w3id.org/did-resolution/v1",
+                "didDocument": { "@context": contexts, "id": doc_id },
+                "didResolutionMetadata": { "contentType": "application/did+ld+json" },
+                "didDocumentMetadata": {
+                    "created": unix_to_iso8601(id_view.createdAt),
+                    "updated": unix_to_iso8601(id_view.updatedAt),
+                    "deactivated": true,
+                    "versionId": id_view.recoveryEpoch.to_string()
+                }
+            }))
+            .unwrap_or_default();
+            return bytes_response(StatusCode::OK, AxumBytes::from(body), W3C_DID_RESOLUTION_CT);
+        }
+
+        let pk_ids_call = IOnChainIdentityRegistryView::getPasskeyIdsCall { identityId: identity_id }.abi_encode();
+        let pk_ids = match state.rpc.eth_call(state.identity_registry, &pk_ids_call).await {
+            Ok(raw) => IOnChainIdentityRegistryView::getPasskeyIdsCall::abi_decode_returns(&raw).unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
+
+        let pk_futs = pk_ids.into_iter().map(|pid| {
+            let rpc = state.rpc.clone();
+            let reg = state.identity_registry;
+            async move {
+                let c = IOnChainIdentityRegistryView::getPasskeyCall {
+                    identityId: identity_id,
+                    credentialIdHash: pid,
+                }
+                .abi_encode();
+                let raw = rpc.eth_call(reg, &c).await.ok()?;
+                IOnChainIdentityRegistryView::getPasskeyCall::abi_decode_returns(&raw).ok()
+            }
+        });
+        let passkeys = join_all(pk_futs).await;
+
+        let ctrl_key_id = format!("{canonical_did}#controller-key");
+        let mut vms = vec![json!({
+            "id": ctrl_key_id,
+            "type": "EcdsaSecp256k1RecoveryMethod2020",
+            "controller": canonical_did,
+            "blockchainAccountId": format!("eip155:{chain_id}:{checksum_addr}")
+        })];
+        let mut auth_refs = vec![ctrl_key_id.clone()];
+
+        for pk in passkeys.into_iter().flatten() {
+            if !pk.active {
+                continue;
+            }
+            let cred_hex = hex::encode(pk.credentialIdHash.as_slice());
+            let vm_id = format!("{canonical_did}#passkey-{}", &cred_hex[..8]);
+            let x_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(pk.qx.as_slice());
+            let y_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(pk.qy.as_slice());
+            vms.push(json!({
+                "id": vm_id,
+                "type": "JsonWebKey2020",
+                "controller": canonical_did,
+                "publicKeyJwk": {
+                    "kty": "EC",
+                    "crv": "P-256",
+                    "x": x_b64,
+                    "y": y_b64
+                }
+            }));
+            auth_refs.push(vm_id);
+        }
+
+        let mut aka = vec![
+            format!("did:pkh:eip155:{chain_id}:{checksum_addr}"),
+            format!("urn:caip10:eip155:{chain_id}:{checksum_addr}"),
+            format!("urn:besu:identity:{identity_id:?}").to_lowercase(),
+        ];
+        if !id_view.handle.is_empty() {
+            aka.push(format!("urn:besu:handle:{}", id_view.handle));
+        }
+
+        let mut services = vec![
+            json!({
+                "id": format!("{canonical_did}#oauth2-server"),
+                "type": "OAuth2AuthorizationServer",
+                "serviceEndpoint": format!("{}/.well-known/oauth-authorization-server", state.base_url)
+            }),
+            json!({
+                "id": format!("{canonical_did}#oidc-userinfo"),
+                "type": "OpenIDConnectUserInfo",
+                "serviceEndpoint": format!("{}/oauth/userinfo", state.base_url)
+            }),
+        ];
+        if !id_view.encryptedMetadataUri.is_empty() {
+            services.push(json!({
+                "id": format!("{canonical_did}#encrypted-profile"),
+                "type": "EncryptedProfileVault",
+                "serviceEndpoint": id_view.encryptedMetadataUri
+            }));
+        }
+
+        let body = serde_json::to_vec(&json!({
+            "@context": "https://w3id.org/did-resolution/v1",
+            "didDocument": {
+                "@context": contexts,
+                "id": canonical_did,
+                "controller": canonical_did,
+                "alsoKnownAs": aka,
+                "verificationMethod": vms,
+                "authentication": auth_refs,
+                "assertionMethod": auth_refs,
+                "capabilityInvocation": [ctrl_key_id],
+                "service": services
+            },
+            "didResolutionMetadata": { "contentType": "application/did+ld+json" },
+            "didDocumentMetadata": {
+                "created": unix_to_iso8601(id_view.createdAt),
+                "updated": unix_to_iso8601(id_view.updatedAt),
+                "deactivated": false,
+                "versionId": id_view.recoveryEpoch.to_string(),
+                "canonicalId": canonical_did
+            }
+        }))
+        .unwrap_or_default();
+        return bytes_response(StatusCode::OK, AxumBytes::from(body), W3C_DID_RESOLUTION_CT);
+    }
+
+    let owner = fallback_addr.unwrap_or(Address::ZERO);
+    let (_, now_ts) = state.rpc.block_number_and_timestamp().await.unwrap_or((0, 0));
+    let usable_call = IOnChainIdentityRegistryView::isOwnerUsableForIssuedAtCall {
+        owner,
+        issuedAt: now_ts,
+    }
+    .abi_encode();
+    let usable = match state.rpc.eth_call(state.identity_registry, &usable_call).await {
+        Ok(raw) => IOnChainIdentityRegistryView::isOwnerUsableForIssuedAtCall::abi_decode_returns(&raw).unwrap_or(true),
+        Err(_) => true,
+    };
+
+    let checksum_addr = owner.to_checksum(None);
+    let canonical_did = format_did(chain_id, owner);
+    if !usable {
+        let body = serde_json::to_vec(&json!({
+            "@context": "https://w3id.org/did-resolution/v1",
+            "didDocument": { "@context": contexts, "id": canonical_did },
+            "didResolutionMetadata": { "contentType": "application/did+ld+json" },
+            "didDocumentMetadata": { "deactivated": true }
+        }))
+        .unwrap_or_default();
+        return bytes_response(StatusCode::OK, AxumBytes::from(body), W3C_DID_RESOLUTION_CT);
+    }
+
+    let ctrl_key_id = format!("{canonical_did}#controller-key");
+    let body = serde_json::to_vec(&json!({
+        "@context": "https://w3id.org/did-resolution/v1",
+        "didDocument": {
+            "@context": contexts,
+            "id": canonical_did,
+            "controller": canonical_did,
+            "alsoKnownAs": [format!("did:pkh:eip155:{chain_id}:{checksum_addr}")],
+            "verificationMethod": [{
+                "id": ctrl_key_id,
+                "type": "EcdsaSecp256k1RecoveryMethod2020",
+                "controller": canonical_did,
+                "blockchainAccountId": format!("eip155:{chain_id}:{checksum_addr}")
+            }],
+            "authentication": [ctrl_key_id],
+            "assertionMethod": [ctrl_key_id],
+            "capabilityInvocation": [ctrl_key_id]
+        },
+        "didResolutionMetadata": { "contentType": "application/did+ld+json" },
+        "didDocumentMetadata": { "deactivated": false, "canonicalId": canonical_did }
+    }))
+    .unwrap_or_default();
+    bytes_response(StatusCode::OK, AxumBytes::from(body), W3C_DID_RESOLUTION_CT)
+}
+
+/// W3C Verifiable Credentials Data Model v2.0 Stateless Verifier (`POST /w3c/credentials/verify`)
+async fn handle_verify_vc(State(state): State<Arc<AppState>>, body: AxumBytes) -> Response {
+    state.requests_total.fetch_add(1, Ordering::Relaxed);
+    let root: Value = match serde_json::from_slice::<Value>(&body) {
+        Ok(v) if v.is_object() => v,
+        _ => return err_json(StatusCode::BAD_REQUEST, "invalid_request", "Expected JSON object body"),
+    };
+    let vc = root.get("verifiableCredential").unwrap_or(&root);
+
+    let has_ctx = vc
+        .get("@context")
+        .and_then(|c| c.as_array())
+        .map(|arr| arr.iter().any(|x| x.as_str() == Some("https://www.w3.org/ns/credentials/v2")))
+        .unwrap_or(false);
+    if !has_ctx {
+        return json_val(StatusCode::OK, json!({ "verified": false, "reason": "missing_w3c_vc_v2_context" }));
+    }
+    let has_type = vc
+        .get("type")
+        .and_then(|t| t.as_array())
+        .map(|arr| arr.iter().any(|x| x.as_str() == Some("VerifiableCredential")))
+        .unwrap_or(false);
+    if !has_type {
+        return json_val(StatusCode::OK, json!({ "verified": false, "reason": "missing_verifiable_credential_type" }));
+    }
+
+    let (Some(vc_id), Some(issuer_did), Some(valid_from_s), Some(valid_until_s), Some(subj), Some(proof_sig)) = (
+        vc.get("id").and_then(|v| v.as_str()),
+        vc.get("issuer").and_then(|v| v.as_str()),
+        vc.get("validFrom").and_then(|v| v.as_str()),
+        vc.get("validUntil").and_then(|v| v.as_str()),
+        vc.get("credentialSubject"),
+        vc.pointer("/proof/proofValue").and_then(|v| v.as_str()),
+    ) else {
+        return json_val(StatusCode::OK, json!({ "verified": false, "reason": "missing_required_vc_properties" }));
+    };
+
+    let chain_id = state.manifest.network.chain_id;
+    let Some(subject_did) = subj.get("id").and_then(|v| v.as_str()) else {
+        return json_val(StatusCode::OK, json!({ "verified": false, "reason": "missing_subject_did" }));
+    };
+    let (Ok(ParsedDid::Address(issuer_addr)), Ok(ParsedDid::Address(subject_addr))) = (
+        parse_besu_did(issuer_did, chain_id),
+        parse_besu_did(subject_did, chain_id),
+    ) else {
+        return json_val(StatusCode::OK, json!({ "verified": false, "reason": "invalid_issuer_or_subject_did" }));
+    };
+
+    let (Some(valid_from), Some(valid_until)) = (iso8601_to_unix(valid_from_s), iso8601_to_unix(valid_until_s)) else {
+        return json_val(StatusCode::OK, json!({ "verified": false, "reason": "invalid_validity_timestamps" }));
+    };
+    if valid_until <= valid_from {
+        return json_val(StatusCode::OK, json!({ "verified": false, "reason": "invalid_validity_timestamps" }));
+    }
+
+    let (_, now_ts) = match state.rpc.block_number_and_timestamp().await {
+        Ok(v) => v,
+        Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e),
+    };
+    if now_ts < valid_from {
+        return json_val(StatusCode::OK, json!({ "verified": false, "reason": "credential_not_yet_valid" }));
+    }
+    if now_ts >= valid_until {
+        return json_val(StatusCode::OK, json!({ "verified": false, "reason": "credential_expired" }));
+    }
+
+    let Ok(identity_id) = parse_b256(subj.get("identityId").and_then(|v| v.as_str()).unwrap_or("")) else {
+        return json_val(StatusCode::OK, json!({ "verified": false, "reason": "invalid_identity_id" }));
+    };
+    let handle = subj.get("handle").and_then(|v| v.as_str()).unwrap_or("");
+    let roles_u256 = subj
+        .get("roles")
+        .ok_or_else(|| "missing".to_string())
+        .and_then(parse_u256_value)
+        .unwrap_or(U256::ZERO);
+
+    // Compute exact EIP-712 digest matching `sdk/src/w3c.ts`
+    let domain_typehash = keccak256_str("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
+    let domain_sep = keccak256(
+        (
+            domain_typehash,
+            keccak256_str("OnChainVerifiableCredential"),
+            keccak256_str("2.0"),
+            U256::from(chain_id),
+            state.identity_registry,
+        )
+            .abi_encode(),
+    );
+    let vc_typehash = keccak256_str(
+        "VerifiableCredential(string id,string issuerDid,string subjectDid,bytes32 identityId,string handle,uint256 roles,uint64 validFrom,uint64 validUntil)",
+    );
+    let struct_hash = keccak256(
+        (
+            vc_typehash,
+            keccak256_str(vc_id),
+            keccak256_str(issuer_did),
+            keccak256_str(subject_did),
+            identity_id,
+            keccak256_str(handle),
+            roles_u256,
+            U256::from(valid_from),
+            U256::from(valid_until),
+        )
+            .abi_encode(),
+    );
+    let mut eip712_buf = [0u8; 66];
+    eip712_buf[0] = 0x19;
+    eip712_buf[1] = 0x01;
+    eip712_buf[2..34].copy_from_slice(domain_sep.as_slice());
+    eip712_buf[34..66].copy_from_slice(struct_hash.as_slice());
+    let digest = keccak256(eip712_buf);
+
+    let Ok(sig_bytes) = parse_hex_bytes(proof_sig) else {
+        return json_val(StatusCode::OK, json!({ "verified": false, "reason": "invalid_eip712_proof_signature" }));
+    };
+    if sig_bytes.len() != 65 {
+        return json_val(StatusCode::OK, json!({ "verified": false, "reason": "invalid_eip712_proof_signature" }));
+    }
+    let v_byte = sig_bytes[64];
+    let rec_idx = match v_byte {
+        27 | 0 => 0u8,
+        28 | 1 => 1u8,
+        _ => return json_val(StatusCode::OK, json!({ "verified": false, "reason": "invalid_eip712_proof_signature" })),
+    };
+    let (Ok(sig), Some(rec_id)) = (
+        Signature::from_slice(&sig_bytes[..64]),
+        RecoveryId::from_byte(rec_idx),
+    ) else {
+        return json_val(StatusCode::OK, json!({ "verified": false, "reason": "invalid_eip712_proof_signature" }));
+    };
+    let Ok(vk) = VerifyingKey::recover_from_prehash(digest.as_slice(), &sig, rec_id) else {
+        return json_val(StatusCode::OK, json!({ "verified": false, "reason": "invalid_eip712_proof_signature" }));
+    };
+    let uncompressed = vk.to_encoded_point(false);
+    let pub_hash = keccak256(&uncompressed.as_bytes()[1..]);
+    let recovered_addr = Address::from_slice(&pub_hash.as_slice()[12..]);
+    if recovered_addr != issuer_addr {
+        return json_val(StatusCode::OK, json!({ "verified": false, "reason": "proof_signer_mismatch" }));
+    }
+
+    let ic = IOnChainIdentityRegistryView::isOwnerUsableForIssuedAtCall {
+        owner: issuer_addr,
+        issuedAt: valid_from,
+    }
+    .abi_encode();
+    let sc = IOnChainIdentityRegistryView::isOwnerUsableForIssuedAtCall {
+        owner: subject_addr,
+        issuedAt: valid_from,
+    }
+    .abi_encode();
+    let (iraw, sraw) = tokio::join!(
+        state.rpc.eth_call(state.identity_registry, &ic),
+        state.rpc.eth_call(state.identity_registry, &sc)
+    );
+    let issuer_ok = iraw
+        .ok()
+        .and_then(|r| IOnChainIdentityRegistryView::isOwnerUsableForIssuedAtCall::abi_decode_returns(&r).ok())
+        .unwrap_or(false);
+    let subject_ok = sraw
+        .ok()
+        .and_then(|r| IOnChainIdentityRegistryView::isOwnerUsableForIssuedAtCall::abi_decode_returns(&r).ok())
+        .unwrap_or(false);
+
+    if !issuer_ok {
+        return json_val(StatusCode::OK, json!({ "verified": false, "reason": "issuer_revoked_or_frozen_on_chain" }));
+    }
+    if !subject_ok {
+        return json_val(StatusCode::OK, json!({ "verified": false, "reason": "subject_revoked_or_frozen_on_chain" }));
+    }
+
+    json_val(
+        StatusCode::OK,
+        json!({
+            "verified": true,
+            "issuer": format_did(chain_id, issuer_addr),
+            "subject": format_did(chain_id, subject_addr)
+        }),
+    )
 }
 
 async fn handle_introspect(
@@ -273,7 +885,7 @@ async fn handle_introspect(
         .await;
 
     match res {
-        Ok((status, body)) => json_response(status, body),
+        Ok((status, body)) => json_bytes_response(status, body),
         Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e),
     }
 }
@@ -281,9 +893,9 @@ async fn handle_introspect(
 /// RUST-SEC-1: PoP assertions carry per-request nonces/deadlines and MUST NEVER enter `block_cache`.
 async fn handle_verify_pop(State(state): State<Arc<AppState>>, body: AxumBytes) -> Response {
     state.requests_total.fetch_add(1, Ordering::Relaxed);
-    let payload: Value = match serde_json::from_slice(&body) {
-        Ok(v) => v,
-        Err(e) => return err_json(StatusCode::BAD_REQUEST, "invalid_request", format!("Bad JSON: {e}")),
+    let payload: Value = match serde_json::from_slice::<Value>(&body) {
+        Ok(v) if v.is_object() => v,
+        _ => return err_json(StatusCode::BAD_REQUEST, "invalid_request", "Expected JSON object body"),
     };
     let Some(pop_val) = payload.get("pop") else {
         return err_json(StatusCode::BAD_REQUEST, "invalid_request", "Missing pop");
@@ -342,9 +954,9 @@ async fn handle_userinfo(
     state.requests_total.fetch_add(1, Ordering::Relaxed);
 
     let body_obj: Value = if !body.is_empty() {
-        match serde_json::from_slice(&body) {
-            Ok(v) => v,
-            Err(e) => return err_json(StatusCode::BAD_REQUEST, "invalid_request", format!("Bad JSON: {e}")),
+        match serde_json::from_slice::<Value>(&body) {
+            Ok(v) if v.is_object() => v,
+            _ => return err_json(StatusCode::BAD_REQUEST, "invalid_request", "Expected JSON object body"),
         }
     } else if let (Some(assert_h), Some(sig_h)) = (
         headers.get("x-pop-assertion").and_then(|v| v.to_str().ok()),
@@ -363,9 +975,9 @@ async fn handle_userinfo(
                 None => return err_json(StatusCode::BAD_REQUEST, "invalid_request", "Invalid base64url X-Pop-Assertion"),
             }
         };
-        let pop_val: Value = match serde_json::from_str(&decoded_str) {
-            Ok(v) => v,
-            Err(e) => return err_json(StatusCode::BAD_REQUEST, "invalid_request", format!("Bad X-Pop-Assertion JSON: {e}")),
+        let pop_val: Value = match serde_json::from_str::<Value>(&decoded_str) {
+            Ok(v) if v.is_object() => v,
+            _ => return err_json(StatusCode::BAD_REQUEST, "invalid_request", "Bad X-Pop-Assertion JSON"),
         };
         json!({ "pop": pop_val, "signature": sig_h })
     } else {
@@ -386,7 +998,6 @@ async fn handle_userinfo(
                 Ok(p) => p,
                 Err(e) => return err_json(StatusCode::BAD_REQUEST, "invalid_request", e),
             };
-            // OPT-PERF-2 + RUST-SEC-1: Single atomic uncached eth_call (PoP + OIDC claims in one EVM execution)
             let calldata = IOnChainSessionManagerView::verifyOAuthPopAndGetOidcClaimsCall {
                 pop,
                 signature: sig,
@@ -416,7 +1027,6 @@ async fn handle_userinfo(
                 Ok(p) => p,
                 Err(e) => return err_json(StatusCode::BAD_REQUEST, "invalid_request", e),
             };
-            // OPT-PERF-2 + RUST-SEC-1: Single atomic uncached eth_call (Session PoP + OIDC claims in one EVM execution)
             let calldata = IOnChainSessionManagerView::verifySessionPopAndGetOidcClaimsCall {
                 pop,
                 signature: sig,
@@ -462,9 +1072,9 @@ async fn handle_userinfo(
 
 async fn handle_verify_session(State(state): State<Arc<AppState>>, body: AxumBytes) -> Response {
     state.requests_total.fetch_add(1, Ordering::Relaxed);
-    let payload: Value = match serde_json::from_slice(&body) {
-        Ok(v) => v,
-        Err(e) => return err_json(StatusCode::BAD_REQUEST, "invalid_request", format!("Bad JSON: {e}")),
+    let payload: Value = match serde_json::from_slice::<Value>(&body) {
+        Ok(v) if v.is_object() => v,
+        _ => return err_json(StatusCode::BAD_REQUEST, "invalid_request", "Expected JSON object body"),
     };
 
     if let (Some(pop_val), Some(sig_str)) = (
@@ -558,7 +1168,7 @@ async fn handle_verify_session(State(state): State<Arc<AppState>>, body: AxumByt
         .await;
 
     match res {
-        Ok((status, body)) => json_response(status, body),
+        Ok((status, body)) => json_bytes_response(status, body),
         Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e),
     }
 }
@@ -568,12 +1178,15 @@ async fn handle_metrics(State(state): State<Arc<AppState>>) -> Response {
         "# HELP rust_adapter_requests_total Total HTTP requests handled by Rust OIDC/OAuth adapter\n\
          # TYPE rust_adapter_requests_total counter\n\
          rust_adapter_requests_total {}\n\
-         # HELP rust_adapter_cache_hits_total Block-synced zero-stale cache hits\n\
+         # HELP rust_adapter_cache_hits_total Block-synced zero-copy cache hits\n\
          # TYPE rust_adapter_cache_hits_total counter\n\
          rust_adapter_cache_hits_total {}\n\
          # HELP rust_adapter_cache_misses_total Direct Besu eth_call cache misses\n\
          # TYPE rust_adapter_cache_misses_total counter\n\
          rust_adapter_cache_misses_total {}\n\
+         # HELP rust_adapter_singleflight_coalesced_total Stampede requests coalesced into in-flight eth_call\n\
+         # TYPE rust_adapter_singleflight_coalesced_total counter\n\
+         rust_adapter_singleflight_coalesced_total {}\n\
          # HELP rust_adapter_pop_direct_total Direct uncached cryptographic PoP verifications\n\
          # TYPE rust_adapter_pop_direct_total counter\n\
          rust_adapter_pop_direct_total {}\n\
@@ -586,15 +1199,19 @@ async fn handle_metrics(State(state): State<Arc<AppState>>) -> Response {
         state.requests_total.load(Ordering::Relaxed),
         state.cache_hits_total.load(Ordering::Relaxed),
         state.cache_misses_total.load(Ordering::Relaxed),
+        state.singleflight_coalesced_total.load(Ordering::Relaxed),
         state.pop_direct_total.load(Ordering::Relaxed),
         state.ws_heads_total.load(Ordering::Relaxed),
         state.current_block.load(Ordering::Relaxed),
     );
     let mut res = (StatusCode::OK, body).into_response();
-    res.headers_mut().insert(
+    let h = res.headers_mut();
+    h.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
     );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     res
 }
 
@@ -684,6 +1301,7 @@ async fn main() {
     let rpc = RpcClient::new_pool(rpc_urls).expect("Failed to create pooled RPC client");
     let auth_server = parse_address(&manifest.contracts.OAuthAuthorizationServer).expect("authServer addr");
     let token_manager = parse_address(&manifest.contracts.OAuthTokenManager).expect("tokenManager addr");
+    let identity_registry = parse_address(&manifest.contracts.OnChainIdentityRegistry).expect("identityRegistry addr");
     let session_manager = parse_address(&manifest.contracts.OnChainSessionManager).expect("sessionManager addr");
 
     let mut scope_names_by_hash = HashMap::new();
@@ -694,6 +1312,7 @@ async fn main() {
     let initial_block = rpc.block_number().await.unwrap_or(0);
     let current_block = Arc::new(AtomicU64::new(initial_block));
     let block_cache = Arc::new(DashMap::new());
+    let inflight_cache = Arc::new(DashMap::new());
     let ws_heads_total = Arc::new(AtomicU64::new(0));
 
     let state = Arc::new(AppState {
@@ -701,6 +1320,7 @@ async fn main() {
         manifest,
         auth_server,
         token_manager,
+        identity_registry,
         session_manager,
         scope_names_by_hash,
         base_url: format!("http://{host}:{port}"),
@@ -709,21 +1329,27 @@ async fn main() {
         ws_enabled,
         current_block: Arc::clone(&current_block),
         block_cache: Arc::clone(&block_cache),
+        inflight_cache: Arc::clone(&inflight_cache),
         ws_heads_total: Arc::clone(&ws_heads_total),
         requests_total: AtomicU64::new(0),
         cache_hits_total: AtomicU64::new(0),
         cache_misses_total: AtomicU64::new(0),
+        singleflight_coalesced_total: AtomicU64::new(0),
         pop_direct_total: AtomicU64::new(0),
     });
 
-    // OPT-PERF-3: Instant push-based WebSocket `eth_subscribe("newHeads")` cache flush + safety HTTP poll
     if state.cache_enabled {
         if let Some(ws_url) = ws_url_opt {
+            let bc = Arc::clone(&block_cache);
+            let ic = Arc::clone(&inflight_cache);
             spawn_ws_new_heads_watcher(
                 ws_url,
                 Arc::clone(&current_block),
-                Arc::clone(&block_cache),
                 Arc::clone(&ws_heads_total),
+                Arc::new(move || {
+                    bc.clear();
+                    ic.clear();
+                }),
             );
         }
         let bg = Arc::clone(&state);
@@ -740,6 +1366,7 @@ async fn main() {
                     let prev = bg.current_block.swap(blk, Ordering::Relaxed);
                     if blk > prev {
                         bg.block_cache.clear();
+                        bg.inflight_cache.clear();
                     }
                 }
             }
@@ -751,6 +1378,8 @@ async fn main() {
         .route("/metrics", get(handle_metrics))
         .route("/.well-known/oauth-authorization-server", get(handle_discovery))
         .route("/.well-known/openid-configuration", get(handle_discovery))
+        .route("/did/{*did}", get(handle_resolve_did))
+        .route("/w3c/credentials/verify", post(handle_verify_vc))
         .route("/oauth/introspect", post(handle_introspect))
         .route("/oauth/verify-pop", post(handle_verify_pop))
         .route("/oauth/userinfo", get(handle_userinfo).post(handle_userinfo))
@@ -761,8 +1390,8 @@ async fn main() {
 
     let addr: SocketAddr = format!("{host}:{port}").parse().expect("Invalid listen addr");
     println!(
-        "[rust-oauth-adapter] High-Performance Stateless Rust OIDC + OAuth 2.0 Gateway listening on http://{addr} (cache={}, wsSync={})",
-        if cache_enabled { "block-synced" } else { "off" },
+        "[rust-oauth-adapter] High-Performance Stateless Rust W3C DID/VC + OIDC + OAuth 2.0 Gateway listening on http://{addr} (cache={}, wsSync={})",
+        if cache_enabled { "block-synced-singleflight" } else { "off" },
         ws_enabled
     );
     let listener = tokio::net::TcpListener::bind(addr).await.expect("Failed to bind port");

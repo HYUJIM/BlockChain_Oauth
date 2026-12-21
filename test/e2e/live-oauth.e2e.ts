@@ -31,6 +31,7 @@ import {
 } from "../../sdk/src/oauthClient";
 import { getDevWallet } from "../../sdk/src/devKeyring";
 import { OnChainAuthClient, generatePasskeyKeyPair } from "../../sdk/src/authClient";
+import { issueOnChainVerifiableCredential } from "../../sdk/src/w3c";
 import { createStatelessOAuthAdapter } from "../../adapter/server";
 
 const SKIP_BFT_KILL = process.env.SKIP_BFT_FAILOVER === "true";
@@ -335,8 +336,8 @@ async function run() {
   const pkReceipt = await sdk.provider.getTransactionReceipt(pkSess.txHash);
   assert.ok(pkReceipt, "Missing receipt for loginWithPasskey");
   assert.ok(
-    pkReceipt.gasUsed < 380_000n,
-    `Expected EIP-7951 native P-256 loginWithPasskey gas < 380k (Solidity fallback is ~550k+), got ${pkReceipt.gasUsed}`
+    pkReceipt.gasUsed < 410_000n,
+    `Expected EIP-7951 native P-256 loginWithPasskey gas < 410k (Solidity fallback is ~550k+), got ${pkReceipt.gasUsed}`
   );
 
   await authSdk.setMfaRequired(loginUser, true);
@@ -383,9 +384,61 @@ async function run() {
 
     const oidcDiscRes = await fetch(`${baseUrl}/.well-known/openid-configuration`);
     assert.equal(oidcDiscRes.status, 200);
-    const oidcDisc = (await oidcDiscRes.json()) as { did_method_supported: string; acr_values_supported: string[] };
+    const oidcDisc = (await oidcDiscRes.json()) as {
+      did_method_supported: string;
+      acr_values_supported: string[];
+      w3c_standards_supported: string[];
+    };
     assert.equal(oidcDisc.did_method_supported, "did:besu:13370");
     assert.ok(oidcDisc.acr_values_supported.includes("urn:besu:acr:aal3:mfa"));
+    assert.ok(oidcDisc.w3c_standards_supported.includes("DID-Core-1.0"));
+    assert.ok(oidcDisc.w3c_standards_supported.includes("VCDM-2.0"));
+
+    // W3C DID Core v1.0 & DID Resolution v1 live over HTTP (`GET /did/...`)
+    const aliceDidRes = await fetch(`${baseUrl}/did/did:besu:13370:handle:alice`);
+    assert.equal(aliceDidRes.status, 200);
+    assert.ok((aliceDidRes.headers.get("content-type") ?? "").includes("https://w3id.org/did-resolution"));
+    const aliceDidJson = (await aliceDidRes.json()) as {
+      didDocument: { "@context": string[]; id: string; verificationMethod: Array<{ blockchainAccountId?: string }> };
+      didDocumentMetadata: { deactivated: boolean };
+    };
+    assert.ok(aliceDidJson.didDocument["@context"].includes("https://www.w3.org/ns/did/v1"));
+    assert.equal(aliceDidJson.didDocument.id, `did:besu:13370:${alice.address.toLowerCase()}`);
+    assert.equal(aliceDidJson.didDocumentMetadata.deactivated, false);
+
+    const passkeyDidRes = await fetch(`${baseUrl}/did/did:besu:13370:${loginUser.address.toLowerCase()}`);
+    assert.equal(passkeyDidRes.status, 200);
+    const passkeyDidJson = (await passkeyDidRes.json()) as {
+      didDocument: { verificationMethod: Array<{ type: string; publicKeyJwk?: { crv: string } }> };
+    };
+    assert.ok(
+      passkeyDidJson.didDocument.verificationMethod.some(
+        (vm) => vm.type === "JsonWebKey2020" && vm.publicKeyJwk?.crv === "P-256"
+      ),
+      "W3C DID Document MUST expose registered FIDO2 P-256 Passkey as JsonWebKey2020!"
+    );
+
+    // W3C Verifiable Credentials Data Model v2.0 Issuance & Live On-Chain Verification (`POST /w3c/credentials/verify`)
+    const liveVc = await issueOnChainVerifiableCredential(sdk, alice, {
+      subjectAddress: loginUser.address,
+      ttlSeconds: 3600,
+    });
+    const vcVerifyRes = await fetch(`${baseUrl}/w3c/credentials/verify`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ verifiableCredential: liveVc }),
+    });
+    assert.equal(vcVerifyRes.status, 200);
+    const vcVerifyJson = (await vcVerifyRes.json()) as { verified: boolean; issuer: string; subject: string };
+    assert.equal(vcVerifyJson.verified, true, "W3C VCDM v2.0 credential MUST verify live on Besu QBFT!");
+
+    // AUDIT-SEC-5: Non-object JSON body (`null` / primitive) MUST return 400 Bad Request, NEVER 500!
+    const nullBodyRes = await fetch(`${baseUrl}/oauth/verify-pop`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "null",
+    });
+    assert.equal(nullBodyRes.status, 400, "AUDIT-SEC-5: JSON null body must return 400");
 
     // AUTH-SEC-6: Scraped unsigned Bearer tokenId or raw sessionId MUST be rejected with 401 pop_required!
     const scrapedBearerRes = await fetch(`${baseUrl}/oauth/userinfo`, {

@@ -12,7 +12,7 @@ x-besu-common: &besu-common
     - SETGID
     - SETUID
   environment:
-    BESU_OPTS: "-Xmx512m"
+    BESU_OPTS: "-Xmx512m -XX:+UseG1GC -XX:MaxGCPauseMillis=50"
   healthcheck:
     test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8545 && BODY='{\"jsonrpc\":\"2.0\",\"method\":\"eth_blockNumber\",\"params\":[],\"id\":1}' && printf 'POST / HTTP/1.1\\r\\nHost: localhost\\r\\nContent-Type: application/json\\r\\nContent-Length: %d\\r\\nConnection: close\\r\\n\\r\\n%s' \"$${#BODY}\" \"$$BODY\" >&3 && grep -q '\"result\"' <&3"]
     interval: 3s
@@ -39,6 +39,7 @@ services:
       - --rpc-http-host=0.0.0.0
       - --rpc-http-port=8545
       - --rpc-http-api=ETH,NET,QBFT,WEB3
+      - --rpc-http-max-active-connections=256
       - --rpc-ws-enabled
       - --rpc-ws-host=0.0.0.0
       - --rpc-ws-port=8546
@@ -76,6 +77,7 @@ services:
       - --rpc-http-host=0.0.0.0
       - --rpc-http-port=8545
       - --rpc-http-api=ETH,NET,QBFT,WEB3
+      - --rpc-http-max-active-connections=256
       - --rpc-ws-enabled
       - --rpc-ws-host=0.0.0.0
       - --rpc-ws-port=8546
@@ -113,6 +115,7 @@ services:
       - --rpc-http-host=0.0.0.0
       - --rpc-http-port=8545
       - --rpc-http-api=ETH,NET,QBFT,WEB3
+      - --rpc-http-max-active-connections=256
       - --rpc-ws-enabled
       - --rpc-ws-host=0.0.0.0
       - --rpc-ws-port=8546
@@ -150,6 +153,7 @@ services:
       - --rpc-http-host=0.0.0.0
       - --rpc-http-port=8545
       - --rpc-http-api=ETH,NET,QBFT,WEB3
+      - --rpc-http-max-active-connections=256
       - --rpc-ws-enabled
       - --rpc-ws-host=0.0.0.0
       - --rpc-ws-port=8546

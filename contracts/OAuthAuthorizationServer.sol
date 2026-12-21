@@ -194,6 +194,14 @@ contract OAuthAuthorizationServer is
         emit IdentityRegistryUpdated(identityRegistry_);
     }
 
+    /**
+     * @notice O(1) emergency revocation of an unsubmitted off-chain EIP-712 `AuthorizeConsent` signature.
+     */
+    function invalidateConsentNonce() external returns (uint256 newNonce) {
+        _useNonce(msg.sender);
+        return nonces(msg.sender);
+    }
+
     // ──────────────────────────────────────────────────────────────────────────
     // Grant 1: Authorization Code + Mandatory PKCE S256 (RFC 6749 §4.1 + RFC 7636)
     // ──────────────────────────────────────────────────────────────────────────

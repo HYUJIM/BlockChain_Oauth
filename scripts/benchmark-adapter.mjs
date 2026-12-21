@@ -103,13 +103,31 @@ async function benchmarkEngine(label, cmd, args, env, port) {
   try {
     await waitForHealth(baseUrl);
 
-    // 1. Functional + AUTH-SEC-6 security parity check
+    // 1. Functional + W3C DID Core v1.0 + AUTH-SEC-6 + AUDIT-SEC-5 security parity check
     const disc = await fetch(`${baseUrl}/.well-known/openid-configuration`);
     assert.equal(disc.status, 200, `${label} discovery failed`);
+    const didRes = await fetch(`${baseUrl}/did/did:besu:13370:handle:alice`);
+    assert.equal(didRes.status, 200, `${label} W3C DID Resolution failed`);
+    assert.ok(
+      (didRes.headers.get("content-type") ?? "").includes("https://w3id.org/did-resolution"),
+      `${label} W3C DID Resolution content-type mismatch`
+    );
+    const didJson = await didRes.json();
+    assert.ok(
+      Array.isArray(didJson?.didDocument?.["@context"]) &&
+        didJson.didDocument["@context"].includes("https://www.w3.org/ns/did/v1"),
+      `${label} W3C DID Core v1.0 @context missing`
+    );
     const unauthUserInfo = await fetch(`${baseUrl}/oauth/userinfo`, {
       headers: { Authorization: "Bearer 0x" + "11".repeat(32) },
     });
     assert.equal(unauthUserInfo.status, 401, `${label} MUST reject unsigned /oauth/userinfo (AUTH-SEC-6)`);
+    const badNullJson = await fetch(`${baseUrl}/oauth/verify-pop`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "null",
+    });
+    assert.equal(badNullJson.status, 400, `${label} MUST return 400 on non-object JSON body (AUDIT-SEC-5)`);
 
     // Warmup
     await runLoad(

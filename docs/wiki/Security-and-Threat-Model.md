@@ -1,6 +1,6 @@
 # Security & Threat Model
 
-BlockChain OAuth has undergone multiple iterative red-team audits across smart contracts, consensus networking, Nginx edge routing, Rust services, Docker containers, and the browser dashboard. Every finding below is locked in by **179 automated static security invariants** (`npm run audit:static`), **22 unit/red-team/75-trial property-fuzzing tests** (`npm test`), and **9 live Besu QBFT E2E checks** (`npm run test:e2e`).
+BlockChain OAuth has undergone multiple iterative red-team audits across smart contracts, consensus networking, Nginx edge routing, Rust services, Docker containers, and the browser dashboard. Every finding below is locked in by **187 automated static security invariants** (`npm run audit:static`), **24 unit/red-team/W3C/75-trial property-fuzzing tests** (`npm test`), and **9 live Besu QBFT E2E checks** (`npm run test:e2e`).
 
 ---
 
@@ -38,11 +38,20 @@ BlockChain OAuth has undergone multiple iterative red-team audits across smart c
 | **CONTRACT-SEC-1** | Frozen identity polluting `OAuthAuthorizationServer` with unexchangeable AuthCodes / Device approvals | Wired `OAuthAuthorizationServer.identityRegistry` so `_createAuthorizationCode` and `revealDeviceDecision(approve=true)` revert immediately for frozen/deactivated subjects. |
 | **DOCKER-SEC-1** | Container privilege escalation, plaintext snapshot backups, and silent Rust monitor alerts | All containers enforce `no-new-privileges:true` + `cap_drop: [ALL]`; `backup-validators.sh` adds OpenSSL AES-256-CBC (PBKDF2 210k) encryption + `decrypt`; `rust-security-monitor` adds async `ALERT_WEBHOOK_URL` delivery. |
 
+### Deep W3C Compliance & Edge Audit Hardening (`AUDIT-SEC-1` – `AUDIT-SEC-5`)
+| ID | Threat Mitigated | Mitigation Implemented |
+|---|---|---|
+| **AUDIT-SEC-1** | Pre-freeze stolen OAuth Access/Refresh tokens resurrecting after an **Owner self-freeze & unfreeze** cycle | `OnChainIdentityRegistry.setAccountFrozen(id, true)` unconditionally stamps `rec.lastSecurityResetAt = uint64(block.timestamp)` on **all** freezes (Owner, Guardian, or Admin). |
+| **AUDIT-SEC-2** | Cross-origin `<iframe allow="publickey-credentials-get">` WebAuthn hijacking, plaintext HTTP origin spoofing, or `clientDataJSON` gas DoS (W3C WebAuthn Level 3 §7.2) | `WebAuthnP256Verifier.verifyAssertion` enforces `MAX_AUTH_DATA_BYTES = 512`, `MAX_CLIENT_DATA_JSON_BYTES = 1024`, rejects `"crossOrigin":true`, and requires HTTPS or loopback (`http://localhost` / `http://127.0.0.1`) `"origin"` on-chain. |
+| **AUDIT-SEC-3** | Malicious/open-redirect or XSS `redirectUri` (`javascript:`, plaintext `http://`, or `#fragment` token leakage per RFC 6749 §3.1.2) | `OAuthClientRegistry._validateRedirectUri` enforces `https://` or explicit loopback `http://localhost` / `http://127.0.0.1` and rejects `#` (`0x23`) and ASCII control/whitespace bytes on registration & update. |
+| **AUDIT-SEC-4** | Unbounded M2M telemetry array growth & inability to revoke leaked off-chain EIP-712 signatures prior to submission | Bounded `SampleResourceVault._metrics` via `MAX_SERVICE_METRICS_HISTORY = 1000` ring buffer; added `OAuthAuthorizationServer.invalidateConsentNonce()` and `OnChainSessionManager.invalidateLoginNonce()`. |
+| **AUDIT-SEC-5** | Webhook SSRF to cloud metadata / RFC1918 IPs, Slowloris socket exhaustion, and non-object JSON (`null`) HTTP 500s | `rust-security-monitor` validates `ALERT_WEBHOOK_URL` (`validate_webhook_url` blocks loopback/RFC1918/link-local `169.254.169.254` unless explicitly opted in); `nginx.conf` enforces `10s` Slowloris timeouts + `reset_timedout_connection on`; TS/Rust adapters validate JSON object roots (`400`). |
+
 ---
 
 ## Automated Verification Suite
 
-- **Static Security Analyzer (`npm run audit:static`)**: **179 deterministic checks** verifying Solidity invariants (`^0.8.28`, zero `tx.origin`, zero `selfdestruct`, zero raw `ecrecover`/`delegatecall`, UUPS `_disableInitializers` / `__gap` / `UPGRADER_ROLE`), Rust PoP cache bypass, Nginx TLS/CSWSH/CORS/CSP rules, Docker least-privilege, Osaka EIP-7951 config, Strict-CSP dashboard (`0` inline `<script>`, `0` inline handlers, `0` `innerHTML`), and zero leaked private keys in manifests.
+- **Static Security Analyzer (`npm run audit:static`)**: **187 deterministic checks** verifying Solidity invariants (`^0.8.28`, zero `tx.origin`, zero `selfdestruct`, zero raw `ecrecover`/`delegatecall`, UUPS `_disableInitializers` / `__gap` / `UPGRADER_ROLE`), W3C DID Core v1.0 / VCDM v2.0 / WebAuthn §7.2 checks, Rust Singleflight & PoP cache bypass, Nginx TLS/CSWSH/CORS/CSP/Slowloris rules, Docker least-privilege, Osaka EIP-7951 config, Strict-CSP dashboard (`0` inline `<script>`, `0` inline handlers, `0` `innerHTML`), and zero leaked private keys in manifests.
 - **Property-Based Fuzzing (`test/unit/OAuth2Fuzz.test.ts`)**: 75 randomized trials across PKCE S256 bounds & mutation rejection, multi-depth Refresh Token scope narrowing & breach lockdown, and GC pruning timing safety.
 - **Production Security Advisories**:
   - For real multi-organization production deployments, distribute the 4+ validators across independent hosts/AZs, keep validator keys in HSM/KMS (HashiCorp Vault, AWS KMS, GCP Cloud KMS), terminate public TLS with CA-issued certificates, and perform an independent external smart-contract audit prior to securing high-value assets.

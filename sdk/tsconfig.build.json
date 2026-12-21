@@ -18,7 +18,8 @@
     "src/index.ts",
     "src/oauthClient.ts",
     "src/authClient.ts",
-    "src/eip712.ts"
+    "src/eip712.ts",
+    "src/w3c.ts"
   ],
   "exclude": [
     "src/cli.ts",

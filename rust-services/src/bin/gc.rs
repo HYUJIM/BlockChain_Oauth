@@ -5,14 +5,28 @@ use blockchain_oauth_rust_services::{
     keccak256_str, load_manifest, parse_address, parse_b256, parse_hex_u64, resolve_rpc_urls,
     IOAuthAuthorizationServerView, IOAuthTokenManagerView, IOnChainSessionManagerView, RpcClient,
 };
+use futures_util::future::join_all;
 use k256::ecdsa::{RecoveryId, SigningKey};
 use rand_core::OsRng;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 const BATCH_SIZE: usize = 50;
+const EVAL_CONCURRENCY: usize = 64;
 const LOG_CHUNK_SIZE: u64 = 2000;
 const GC_TX_GAS_LIMIT: u64 = 6_000_000;
+
+/// PERF-OPT-2: Incremental block cursor + active pending set tracker.
+/// Eliminates O(genesis..head) full-chain `eth_getLogs` rescans across periodic daemon sweeps.
+#[derive(Default)]
+struct GcCursorState {
+    last_scanned_block: Option<u64>,
+    pending_auth_codes: HashSet<B256>,
+    pending_device_codes: HashSet<B256>,
+    pending_commits: HashMap<B256, u64>,
+    pending_tokens: HashSet<B256>,
+    pending_sessions: HashSet<B256>,
+}
 
 fn topic0(sig: &str) -> String {
     format!("{:?}", keccak256_str(sig)).to_lowercase()
@@ -21,7 +35,7 @@ fn topic0(sig: &str) -> String {
 fn address_from_signing_key(key: &SigningKey) -> Address {
     let verifying_key = key.verifying_key();
     let encoded = verifying_key.to_encoded_point(false);
-    let pub_bytes = &encoded.as_bytes()[1..]; // 64 uncompressed bytes (X || Y)
+    let pub_bytes = &encoded.as_bytes()[1..];
     let hash = keccak256(pub_bytes);
     Address::from_slice(&hash.as_slice()[12..])
 }
@@ -67,14 +81,14 @@ fn sign_zero_gas_eip155_tx(
 ) -> Result<Vec<u8>, String> {
     let unsigned_items = vec![
         rlp_u64(nonce),
-        rlp_u64(0),               // gasPrice = 0 (Zero-Gas Besu QBFT)
-        rlp_u64(GC_TX_GAS_LIMIT), // gasLimit
-        rlp_bytes(to.as_slice()), // to (20 bytes)
-        rlp_u64(0),               // value = 0
-        rlp_bytes(calldata),      // data
-        rlp_u64(chain_id),        // EIP-155 chainId
-        rlp_u64(0),               // EIP-155 empty r
-        rlp_u64(0),               // EIP-155 empty s
+        rlp_u64(0),
+        rlp_u64(GC_TX_GAS_LIMIT),
+        rlp_bytes(to.as_slice()),
+        rlp_u64(0),
+        rlp_bytes(calldata),
+        rlp_u64(chain_id),
+        rlp_u64(0),
+        rlp_u64(0),
     ];
     let unsigned_rlp = rlp_encode_list(&unsigned_items);
     let sighash = keccak256(&unsigned_rlp);
@@ -140,7 +154,15 @@ async fn submit_prune_batches(
     Ok(pruned_total)
 }
 
+#[derive(Clone, Copy)]
+enum EvalDisposition {
+    Prunable(B256),
+    KeepPending,
+    AlreadyGone(B256),
+}
+
 async fn run_gc_sweep(
+    state: &mut GcCursorState,
     rpc: &RpcClient,
     signing_key: &SigningKey,
     pruner_addr: Address,
@@ -153,133 +175,196 @@ async fn run_gc_sweep(
     session_manager: Address,
 ) -> Result<usize, String> {
     let (to_block, now_ts) = rpc.block_number_and_timestamp().await?;
+    let from_block = state.last_scanned_block.map(|b| b + 1).unwrap_or(0);
 
-    let t_auth = topic0("AuthorizationCodeIssued(bytes32,bytes32,address,address,bytes32,uint64)");
-    let t_dev = topic0("DeviceCodeRequested(bytes32,bytes32,bytes32,uint64)");
-    let t_commit = topic0("DeviceDecisionCommitted(bytes32,address,uint256)");
-    let t_tok = topic0("TokenIssued(bytes32,bytes32,bytes32,address,address,uint8,uint64)");
-    let t_sess = topic0("SessionCreated(bytes32,bytes32,address,address,bytes32,uint8,uint64)");
+    if from_block <= to_block {
+        let t_auth = topic0("AuthorizationCodeIssued(bytes32,bytes32,address,address,bytes32,uint64)");
+        let t_dev = topic0("DeviceCodeRequested(bytes32,bytes32,bytes32,uint64)");
+        let t_commit = topic0("DeviceDecisionCommitted(bytes32,address,uint256)");
+        let t_tok = topic0("TokenIssued(bytes32,bytes32,bytes32,address,address,uint8,uint64)");
+        let t_sess = topic0("SessionCreated(bytes32,bytes32,address,address,bytes32,uint8,uint64)");
 
-    let (auth_logs, dev_logs, commit_logs, tok_logs, sess_logs) = tokio::try_join!(
-        rpc.get_logs_filtered_chunked(auth_server_str, &t_auth, 0, to_block, LOG_CHUNK_SIZE),
-        rpc.get_logs_filtered_chunked(auth_server_str, &t_dev, 0, to_block, LOG_CHUNK_SIZE),
-        rpc.get_logs_filtered_chunked(auth_server_str, &t_commit, 0, to_block, LOG_CHUNK_SIZE),
-        rpc.get_logs_filtered_chunked(token_manager_str, &t_tok, 0, to_block, LOG_CHUNK_SIZE),
-        rpc.get_logs_filtered_chunked(session_manager_str, &t_sess, 0, to_block, LOG_CHUNK_SIZE),
-    )?;
+        let (auth_logs, dev_logs, commit_logs, tok_logs, sess_logs) = tokio::try_join!(
+            rpc.get_logs_filtered_chunked(auth_server_str, &t_auth, from_block, to_block, LOG_CHUNK_SIZE),
+            rpc.get_logs_filtered_chunked(auth_server_str, &t_dev, from_block, to_block, LOG_CHUNK_SIZE),
+            rpc.get_logs_filtered_chunked(auth_server_str, &t_commit, from_block, to_block, LOG_CHUNK_SIZE),
+            rpc.get_logs_filtered_chunked(token_manager_str, &t_tok, from_block, to_block, LOG_CHUNK_SIZE),
+            rpc.get_logs_filtered_chunked(session_manager_str, &t_sess, from_block, to_block, LOG_CHUNK_SIZE),
+        )?;
 
-    // 1. Prunable Authorization Codes (used OR expired)
+        for log in auth_logs {
+            if let Some(id) = log.topics.get(1).and_then(|t| parse_b256(t).ok()) {
+                state.pending_auth_codes.insert(id);
+            }
+        }
+        for log in dev_logs {
+            if let Some(id) = log.topics.get(1).and_then(|t| parse_b256(t).ok()) {
+                state.pending_device_codes.insert(id);
+            }
+        }
+        for log in commit_logs {
+            if let Some(id) = log.topics.get(1).and_then(|t| parse_b256(t).ok()) {
+                let c_blk = parse_hex_u64(&log.block_number).unwrap_or(to_block);
+                state.pending_commits.entry(id).or_insert(c_blk);
+            }
+        }
+        for log in tok_logs {
+            if let Some(id) = log.topics.get(1).and_then(|t| parse_b256(t).ok()) {
+                state.pending_tokens.insert(id);
+            }
+        }
+        for log in sess_logs {
+            if let Some(id) = log.topics.get(1).and_then(|t| parse_b256(t).ok()) {
+                state.pending_sessions.insert(id);
+            }
+        }
+        state.last_scanned_block = Some(to_block);
+    }
+
+    // 1. Evaluate pending Auth Codes concurrently in 64-call micro-batched groups
     let mut prunable_auth_codes = Vec::new();
-    let mut seen_auth = HashSet::new();
-    for log in auth_logs {
-        let Some(t1) = log.topics.get(1) else { continue };
-        let Ok(id) = parse_b256(t1) else { continue };
-        if !seen_auth.insert(id) {
-            continue;
-        }
-        let calldata = IOAuthAuthorizationServerView::getAuthorizationCodeCall { authCodeId: id }.abi_encode();
-        if let Ok(raw) = rpc.eth_call(auth_server, &calldata).await {
-            if let Ok(code) = IOAuthAuthorizationServerView::getAuthorizationCodeCall::abi_decode_returns(&raw) {
-                if code.used || now_ts > code.expiresAt {
-                    prunable_auth_codes.push(id);
+    let auth_candidates: Vec<B256> = state.pending_auth_codes.iter().copied().collect();
+    for group in auth_candidates.chunks(EVAL_CONCURRENCY) {
+        let futs = group.iter().copied().map(|id| {
+            let rpc = rpc.clone();
+            async move {
+                let calldata = IOAuthAuthorizationServerView::getAuthorizationCodeCall { authCodeId: id }.abi_encode();
+                match rpc.eth_call(auth_server, &calldata).await {
+                    Ok(raw) => match IOAuthAuthorizationServerView::getAuthorizationCodeCall::abi_decode_returns(&raw) {
+                        Ok(code) if code.used || now_ts > code.expiresAt => EvalDisposition::Prunable(id),
+                        Ok(_) => EvalDisposition::KeepPending,
+                        Err(_) => EvalDisposition::AlreadyGone(id),
+                    },
+                    Err(_) => EvalDisposition::AlreadyGone(id),
                 }
+            }
+        });
+        for disp in join_all(futs).await {
+            match disp {
+                EvalDisposition::Prunable(id) => prunable_auth_codes.push(id),
+                EvalDisposition::AlreadyGone(id) => { state.pending_auth_codes.remove(&id); }
+                EvalDisposition::KeepPending => {}
             }
         }
     }
 
-    // 2. Prunable Device Codes (DENIED=3, CONSUMED=4, OR expired)
+    // 2. Evaluate pending Device Codes concurrently
     let mut prunable_device_codes = Vec::new();
-    let mut seen_dev = HashSet::new();
-    for log in dev_logs {
-        let Some(t1) = log.topics.get(1) else { continue };
-        let Ok(id) = parse_b256(t1) else { continue };
-        if !seen_dev.insert(id) {
-            continue;
-        }
-        let calldata = IOAuthAuthorizationServerView::getDeviceAuthorizationCall { deviceCode: id }.abi_encode();
-        if let Ok(raw) = rpc.eth_call(auth_server, &calldata).await {
-            if let Ok(rec) = IOAuthAuthorizationServerView::getDeviceAuthorizationCall::abi_decode_returns(&raw) {
-                if rec.status == 3 || rec.status == 4 || now_ts > rec.expiresAt {
-                    prunable_device_codes.push(id);
+    let dev_candidates: Vec<B256> = state.pending_device_codes.iter().copied().collect();
+    for group in dev_candidates.chunks(EVAL_CONCURRENCY) {
+        let futs = group.iter().copied().map(|id| {
+            let rpc = rpc.clone();
+            async move {
+                let calldata = IOAuthAuthorizationServerView::getDeviceAuthorizationCall { deviceCode: id }.abi_encode();
+                match rpc.eth_call(auth_server, &calldata).await {
+                    Ok(raw) => match IOAuthAuthorizationServerView::getDeviceAuthorizationCall::abi_decode_returns(&raw) {
+                        Ok(rec) if rec.status == 3 || rec.status == 4 || now_ts > rec.expiresAt => EvalDisposition::Prunable(id),
+                        Ok(_) => EvalDisposition::KeepPending,
+                        Err(_) => EvalDisposition::AlreadyGone(id),
+                    },
+                    Err(_) => EvalDisposition::AlreadyGone(id),
                 }
+            }
+        });
+        for disp in join_all(futs).await {
+            match disp {
+                EvalDisposition::Prunable(id) => prunable_device_codes.push(id),
+                EvalDisposition::AlreadyGone(id) => { state.pending_device_codes.remove(&id); }
+                EvalDisposition::KeepPending => {}
             }
         }
     }
 
-    // 3. Prunable Expired Device Commits (> 100 blocks old)
+    // 3. Expired Device Commits (> 100 blocks old)
     let mut prunable_commits = Vec::new();
-    let mut seen_commits = HashSet::new();
-    for log in commit_logs {
-        let Some(t1) = log.topics.get(1) else { continue };
-        let Ok(commitment) = parse_b256(t1) else { continue };
-        if !seen_commits.insert(commitment) {
-            continue;
-        }
-        let c_block = parse_hex_u64(&log.block_number).unwrap_or(to_block);
+    for (&commitment, &c_block) in &state.pending_commits {
         if to_block > c_block.saturating_add(100) {
             prunable_commits.push(commitment);
         }
     }
 
-    // 4. Prunable Tokens (respects RFC 9700: retains unexpired consumed refresh tokens unless family revoked)
+    // 4. Evaluate pending Tokens concurrently (preserves unexpired consumed RTs for RFC 9700 breach detection)
     let mut prunable_tokens = Vec::new();
-    let mut seen_tok = HashSet::new();
-    for log in tok_logs {
-        let Some(t1) = log.topics.get(1) else { continue };
-        let Ok(id) = parse_b256(t1) else { continue };
-        if !seen_tok.insert(id) {
-            continue;
-        }
-        let calldata = IOAuthTokenManagerView::introspectCall { tokenId: id }.abi_encode();
-        if let Ok(raw) = rpc.eth_call(token_manager, &calldata).await {
-            if let Ok(info) = IOAuthTokenManagerView::introspectCall::abi_decode_returns(&raw) {
+    let tok_candidates: Vec<B256> = state.pending_tokens.iter().copied().collect();
+    for group in tok_candidates.chunks(EVAL_CONCURRENCY) {
+        let futs = group.iter().copied().map(|id| {
+            let rpc = rpc.clone();
+            async move {
+                let calldata = IOAuthTokenManagerView::introspectCall { tokenId: id }.abi_encode();
+                let Ok(raw) = rpc.eth_call(token_manager, &calldata).await else {
+                    return EvalDisposition::KeepPending;
+                };
+                let Ok(info) = IOAuthTokenManagerView::introspectCall::abi_decode_returns(&raw) else {
+                    return EvalDisposition::KeepPending;
+                };
                 if info.tokenId == B256::ZERO {
-                    continue; // Already pruned
+                    return EvalDisposition::AlreadyGone(id);
                 }
                 let is_expired = info.expiresAt <= now_ts;
                 let is_access = info.tokenType == 0;
-                let fam_call = IOAuthTokenManagerView::isFamilyRevokedCall {
-                    familyId: info.familyId,
+                if is_access && (!info.active || is_expired || info.revoked) {
+                    return EvalDisposition::Prunable(id);
                 }
-                .abi_encode();
-                let fam_dead = match rpc.eth_call(token_manager, &fam_call).await {
-                    Ok(fraw) => IOAuthTokenManagerView::isFamilyRevokedCall::abi_decode_returns(&fraw)
-                        .unwrap_or(false),
-                    Err(_) => false,
-                };
-                if (is_access && (!info.active || is_expired || info.revoked || fam_dead))
-                    || (!is_access && (is_expired || fam_dead))
-                {
-                    prunable_tokens.push(id);
+                if !is_access && is_expired {
+                    return EvalDisposition::Prunable(id);
                 }
+                let fam_call = IOAuthTokenManagerView::isFamilyRevokedCall { familyId: info.familyId }.abi_encode();
+                let fam_dead = rpc
+                    .eth_call(token_manager, &fam_call)
+                    .await
+                    .ok()
+                    .and_then(|f| IOAuthTokenManagerView::isFamilyRevokedCall::abi_decode_returns(&f).ok())
+                    .unwrap_or(false);
+                if fam_dead {
+                    EvalDisposition::Prunable(id)
+                } else {
+                    EvalDisposition::KeepPending
+                }
+            }
+        });
+        for disp in join_all(futs).await {
+            match disp {
+                EvalDisposition::Prunable(id) => prunable_tokens.push(id),
+                EvalDisposition::AlreadyGone(id) => { state.pending_tokens.remove(&id); }
+                EvalDisposition::KeepPending => {}
             }
         }
     }
 
-    // 5. Prunable On-Chain Login Sessions (revoked, expired, OR epoch-invalidated)
+    // 5. Evaluate pending Login Sessions concurrently
     let mut prunable_sessions = Vec::new();
-    let mut seen_sess = HashSet::new();
-    for log in sess_logs {
-        let Some(t1) = log.topics.get(1) else { continue };
-        let Ok(id) = parse_b256(t1) else { continue };
-        if !seen_sess.insert(id) {
-            continue;
-        }
-        let s_call = IOnChainSessionManagerView::getSessionCall { sessionId: id }.abi_encode();
-        if let Ok(raw) = rpc.eth_call(session_manager, &s_call).await {
-            if let Ok(s) = IOnChainSessionManagerView::getSessionCall::abi_decode_returns(&raw) {
-                let ep_call = IOnChainSessionManagerView::getSessionEpochCall {
-                    identityId: s.identityId,
-                }
-                .abi_encode();
-                let current_epoch = match rpc.eth_call(session_manager, &ep_call).await {
-                    Ok(eraw) => IOnChainSessionManagerView::getSessionEpochCall::abi_decode_returns(&eraw)
-                        .unwrap_or(0),
-                    Err(_) => 0,
+    let sess_candidates: Vec<B256> = state.pending_sessions.iter().copied().collect();
+    for group in sess_candidates.chunks(EVAL_CONCURRENCY) {
+        let futs = group.iter().copied().map(|id| {
+            let rpc = rpc.clone();
+            async move {
+                let s_call = IOnChainSessionManagerView::getSessionCall { sessionId: id }.abi_encode();
+                let Ok(raw) = rpc.eth_call(session_manager, &s_call).await else {
+                    return EvalDisposition::AlreadyGone(id);
                 };
-                if s.revoked || now_ts >= s.expiresAt || s.epoch < current_epoch {
-                    prunable_sessions.push(id);
+                let Ok(s) = IOnChainSessionManagerView::getSessionCall::abi_decode_returns(&raw) else {
+                    return EvalDisposition::AlreadyGone(id);
+                };
+                if s.revoked || now_ts >= s.expiresAt || !s.active {
+                    let ep_call = IOnChainSessionManagerView::getSessionEpochCall { identityId: s.identityId }.abi_encode();
+                    let current_epoch = rpc
+                        .eth_call(session_manager, &ep_call)
+                        .await
+                        .ok()
+                        .and_then(|e| IOnChainSessionManagerView::getSessionEpochCall::abi_decode_returns(&e).ok())
+                        .unwrap_or(0);
+                    if s.revoked || now_ts >= s.expiresAt || s.epoch < current_epoch {
+                        return EvalDisposition::Prunable(id);
+                    }
                 }
+                EvalDisposition::KeepPending
+            }
+        });
+        for disp in join_all(futs).await {
+            match disp {
+                EvalDisposition::Prunable(id) => prunable_sessions.push(id),
+                EvalDisposition::AlreadyGone(id) => { state.pending_sessions.remove(&id); }
+                EvalDisposition::KeepPending => {}
             }
         }
     }
@@ -304,6 +389,10 @@ async fn run_gc_sweep(
             |batch| IOAuthAuthorizationServerView::pruneExpiredDeviceCommitsCall { commitments: batch }.abi_encode(),
         )
         .await?;
+        for id in &prunable_commits {
+            state.pending_commits.remove(id);
+        }
+
         total_pruned += submit_prune_batches(
             rpc,
             signing_key,
@@ -315,6 +404,10 @@ async fn run_gc_sweep(
             |batch| IOAuthAuthorizationServerView::pruneExpiredAuthCodesCall { authCodeIds: batch }.abi_encode(),
         )
         .await?;
+        for id in &prunable_auth_codes {
+            state.pending_auth_codes.remove(id);
+        }
+
         total_pruned += submit_prune_batches(
             rpc,
             signing_key,
@@ -326,6 +419,10 @@ async fn run_gc_sweep(
             |batch| IOAuthAuthorizationServerView::pruneExpiredDeviceCodesCall { deviceCodeIds: batch }.abi_encode(),
         )
         .await?;
+        for id in &prunable_device_codes {
+            state.pending_device_codes.remove(id);
+        }
+
         total_pruned += submit_prune_batches(
             rpc,
             signing_key,
@@ -337,6 +434,10 @@ async fn run_gc_sweep(
             |batch| IOAuthTokenManagerView::pruneExpiredTokensCall { tokenIds: batch }.abi_encode(),
         )
         .await?;
+        for id in &prunable_tokens {
+            state.pending_tokens.remove(id);
+        }
+
         total_pruned += submit_prune_batches(
             rpc,
             signing_key,
@@ -348,10 +449,13 @@ async fn run_gc_sweep(
             |batch| IOnChainSessionManagerView::pruneExpiredSessionsCall { sessionIds: batch }.abi_encode(),
         )
         .await?;
+        for id in &prunable_sessions {
+            state.pending_sessions.remove(id);
+        }
     }
 
     println!(
-        "[rust-storage-gc] Sweep complete @ block #{to_block}: candidates={{commit:{}, auth:{}, device:{}, token:{}, session:{}}}, pruned={total_pruned}",
+        "[rust-storage-gc] Sweep complete @ blocks {from_block}..={to_block}: candidates={{commit:{}, auth:{}, device:{}, token:{}, session:{}}}, pruned={total_pruned}",
         prunable_commits.len(),
         prunable_auth_codes.len(),
         prunable_device_codes.len(),
@@ -378,14 +482,15 @@ async fn main() {
     let token_manager = parse_address(&manifest.contracts.OAuthTokenManager).expect("tokenManager addr");
     let session_manager = parse_address(&manifest.contracts.OnChainSessionManager).expect("sessionManager addr");
 
-    // Ephemeral RAM-only 0-ETH signer — zero privileges, zero persisted private keys!
     let signing_key = SigningKey::random(&mut OsRng);
     let pruner_addr = address_from_signing_key(&signing_key);
+    let mut gc_state = GcCursorState::default();
     println!(
-        "[rust-storage-gc] Pure-Rust Permissionless Storage GC Worker started (pruner={pruner_addr:?}, 0 ETH, chainId={chain_id})"
+        "[rust-storage-gc] Pure-Rust Incremental Storage GC Worker started (pruner={pruner_addr:?}, 0 ETH, chainId={chain_id})"
     );
 
     if let Err(e) = run_gc_sweep(
+        &mut gc_state,
         &rpc,
         &signing_key,
         pruner_addr,
@@ -409,12 +514,13 @@ async fn main() {
         return;
     }
 
-    println!("[rust-storage-gc] Scheduled every {interval_secs}s...");
+    println!("[rust-storage-gc] Scheduled incremental sweeps every {interval_secs}s...");
     let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
-    ticker.tick().await; // consume immediate first tick
+    ticker.tick().await;
     loop {
         ticker.tick().await;
         if let Err(e) = run_gc_sweep(
+            &mut gc_state,
             &rpc,
             &signing_key,
             pruner_addr,
