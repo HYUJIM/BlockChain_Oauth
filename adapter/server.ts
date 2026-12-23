@@ -85,6 +85,22 @@ function parseJsonObject(raw: string): Record<string, unknown> | null {
   }
 }
 
+function parseUnsignedBigInt(val: unknown): bigint | null {
+  if (typeof val === "number") {
+    if (!Number.isSafeInteger(val) || val < 0) return null;
+    return BigInt(val);
+  }
+  if (typeof val === "string" && /^(0x[0-9a-fA-F]+|[0-9]+)$/.test(val.trim())) {
+    try {
+      const b = BigInt(val.trim());
+      return b >= 0n ? b : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
 function parseParams(contentType: string | undefined, raw: string): Record<string, string> | null {
   if (contentType && contentType.includes("application/json")) {
     const obj = parseJsonObject(raw);
@@ -290,7 +306,12 @@ export function createStatelessOAuthAdapter(sdk?: OnChainOAuthClient) {
 
         let claims;
         if (bodyObj.pop && typeof bodyObj.signature === "string") {
-          const pop = bodyObj.pop as Record<string, string | number>;
+          const pop = bodyObj.pop as Record<string, unknown>;
+          const nonce = parseUnsignedBigInt(pop.nonce);
+          const deadline = parseUnsignedBigInt(pop.deadline);
+          if (nonce === null || deadline === null) {
+            return sendJson(res, 400, { error: "invalid_request", error_description: "Invalid pop nonce or deadline" });
+          }
           if (typeof pop.tokenId === "string" && /^0x[0-9a-fA-F]{64}$/.test(pop.tokenId)) {
             // OPT-PERF-2: Single-RPC atomic OAuth DPoP verification + OIDC UserInfo claims lookup
             const [popOk, oidcClaims] = await client.sessionManager.verifyOAuthPopAndGetOidcClaims(
@@ -298,8 +319,8 @@ export function createStatelessOAuthAdapter(sdk?: OnChainOAuthClient) {
                 tokenId: pop.tokenId,
                 targetResource: String(pop.targetResource),
                 targetSelector: String(pop.targetSelector),
-                nonce: BigInt(pop.nonce),
-                deadline: BigInt(pop.deadline),
+                nonce,
+                deadline,
               },
               bodyObj.signature
             );
@@ -314,8 +335,8 @@ export function createStatelessOAuthAdapter(sdk?: OnChainOAuthClient) {
                 sessionId: pop.sessionId,
                 domainHash: String(pop.domainHash),
                 actionHash: String(pop.actionHash),
-                nonce: BigInt(pop.nonce),
-                deadline: BigInt(pop.deadline),
+                nonce,
+                deadline,
               },
               bodyObj.signature
             );
@@ -393,13 +414,18 @@ export function createStatelessOAuthAdapter(sdk?: OnChainOAuthClient) {
         };
 
         if (payload.pop && payload.signature) {
+          const nonce = parseUnsignedBigInt(payload.pop.nonce);
+          const deadline = parseUnsignedBigInt(payload.pop.deadline);
+          if (nonce === null || deadline === null) {
+            return sendJson(res, 400, { error: "invalid_request", error_description: "Invalid pop nonce or deadline" });
+          }
           const [active, identityId, owner, roles] = await client.sessionManager.verifySessionPopView(
             {
               sessionId: payload.pop.sessionId,
               domainHash: payload.pop.domainHash,
               actionHash: payload.pop.actionHash,
-              nonce: BigInt(payload.pop.nonce),
-              deadline: BigInt(payload.pop.deadline),
+              nonce,
+              deadline,
             },
             payload.signature
           );
@@ -494,14 +520,19 @@ export function createStatelessOAuthAdapter(sdk?: OnChainOAuthClient) {
         if (!payload.pop || !payload.signature) {
           return sendJson(res, 400, { error: "invalid_request", error_description: "Missing pop or signature" });
         }
+        const nonce = parseUnsignedBigInt(payload.pop.nonce);
+        const deadline = parseUnsignedBigInt(payload.pop.deadline);
+        if (nonce === null || deadline === null) {
+          return sendJson(res, 400, { error: "invalid_request", error_description: "Invalid pop nonce or deadline" });
+        }
         const scopeHash = payload.requiredScope ? computeScopeId(payload.requiredScope) : ethers.ZeroHash;
         const [active, subject, clientId] = await client.tokenManager.verifyPopView(
           {
             tokenId: payload.pop.tokenId,
             targetResource: payload.pop.targetResource,
             targetSelector: payload.pop.targetSelector,
-            nonce: BigInt(payload.pop.nonce),
-            deadline: BigInt(payload.pop.deadline),
+            nonce,
+            deadline,
           },
           scopeHash,
           payload.signature
@@ -511,9 +542,14 @@ export function createStatelessOAuthAdapter(sdk?: OnChainOAuthClient) {
 
       return sendJson(res, 404, { error: "not_found" });
     } catch (err) {
+      if (err instanceof Error && err.message === "Payload too large") {
+        return sendJson(res, 413, { error: "payload_too_large", error_description: "Request body exceeds 16KB limit" });
+      }
+      // FINAL-SEC-3: Log full detail server-side only; NEVER leak internal Besu RPC URLs/stack details to HTTP callers!
+      console.error("[oauth-adapter] Internal error:", err instanceof Error ? err.message : String(err));
       return sendJson(res, 500, {
         error: "server_error",
-        error_description: err instanceof Error ? err.message : String(err),
+        error_description: "Internal upstream verification error",
       });
     }
   });

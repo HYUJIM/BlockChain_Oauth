@@ -472,5 +472,23 @@ describe("W3C DID Core v1.0, VCDM v2.0, VP v2.0, Bitstring Status List v1.0 & Be
     await expect(didVcRegistry.getCredentialAnchor(hExpire)).to.be.reverted;
     const revAnchor = await didVcRegistry.getCredentialAnchor(hRevoked);
     expect(Number(revAnchor.status)).to.equal(3);
+
+    // 5) FINAL-SEC-1: Status List slot collision prevention — 2nd VC MUST NOT reuse an already allocated index!
+    const collisionList = ethers.keccak256(ethers.toUtf8Bytes("collision-guard-list"));
+    await didVcRegistry.connect(issuer).createStatusList(collisionList, 0, 1024);
+    expect(await didVcRegistry.isStatusSlotAllocated(collisionList, 77)).to.equal(false);
+
+    const hSlotA = ethers.keccak256(ethers.toUtf8Bytes("vc-slot-77-A"));
+    const hSlotB = ethers.keccak256(ethers.toUtf8Bytes("vc-slot-77-B"));
+    const latestTs = Number((await ethers.provider.getBlock("latest"))!.timestamp);
+    await didVcRegistry
+      .connect(issuer)
+      .anchorCredential(hSlotA, holder.address, DEFAULT_VC_SCHEMA_HASH, latestTs, latestTs + 600, collisionList, 77);
+    expect(await didVcRegistry.isStatusSlotAllocated(collisionList, 77)).to.equal(true);
+    await expect(
+      didVcRegistry
+        .connect(issuer)
+        .anchorCredential(hSlotB, holder.address, DEFAULT_VC_SCHEMA_HASH, latestTs, latestTs + 600, collisionList, 77)
+    ).to.be.reverted;
   });
 });

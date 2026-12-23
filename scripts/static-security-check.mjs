@@ -283,16 +283,21 @@ check(
   /function _validateServiceUri/.test(besuDidVcSrc)
 );
 check(
-  "BesuDidVcRegistry blocks post-dated validFrom freeze bypass (DEEP-SEC-1) & zero-gas anonymous DoS + VC GC (DEEP-SEC-2)",
+  "BesuDidVcRegistry blocks post-dated validFrom freeze bypass (DEEP-SEC-1), zero-gas anonymous DoS + VC GC (DEEP-SEC-2) & Status List slot collisions (FINAL-SEC-1)",
   /cred\.anchoredAt < cred\.validFrom \? cred\.anchoredAt : cred\.validFrom/.test(besuDidVcSrc) &&
   /function _requireRegisteredUsableIdentity/.test(besuDidVcSrc) &&
   /requireAccreditedIssuerForAnchoring/.test(besuDidVcSrc) &&
   /function revokeAllVerificationMethods/.test(besuDidVcSrc) &&
-  /function pruneExpiredCredentials/.test(besuDidVcSrc)
+  /function pruneExpiredCredentials/.test(besuDidVcSrc) &&
+  /_statusSlotAllocated/.test(besuDidVcSrc) &&
+  /status_slot_already_allocated/.test(besuDidVcSrc)
 );
 const rustLibSrc = fs.readFileSync(path.join(rootDir, "rust-services/src/lib.rs"), "utf8");
+const tsMonitorSrc = fs.readFileSync(path.join(rootDir, "ops/security-monitor.ts"), "utf8");
+const rustDockerfileSrc = fs.readFileSync(path.join(rootDir, "Dockerfile.rust-services"), "utf8");
+const pkgJsonSrc = fs.readFileSync(path.join(rootDir, "package.json"), "utf8");
 check(
-  "Zero-copy Singleflight cache (incl. DID & StatusList), 0-RPC block timestamp, gzip, ConcurrencyLimit, graceful shutdown & VC GC (PERF-OPT/DEEP-PERF)",
+  "Zero-copy Singleflight cache (incl. DID & StatusList), 0-RPC block timestamp, gzip, ConcurrencyLimit, graceful shutdown & bounded VC GC (PERF-OPT/DEEP-PERF/FINAL-SEC-4)",
   /SingleflightCell/.test(rustAdapterSrc) &&
   /cached_block_timestamp/.test(rustAdapterSrc) &&
   /CompressionLayer::new\(\)/.test(rustAdapterSrc) &&
@@ -300,15 +305,34 @@ check(
   /with_graceful_shutdown\(shutdown_signal\(\)\)/.test(rustAdapterSrc) &&
   /RPC_BATCH_STALL_US/.test(rustLibSrc) &&
   /GcCursorState/.test(rustGcSrc) &&
+  /MAX_TRACKED_PENDING/.test(rustGcSrc) &&
+  /shutdown_signal\(\)/.test(rustGcSrc) &&
   /pruneExpiredCredentialsCall/.test(rustGcSrc) &&
   /batchMaxCount:\s*32/.test(oauthClientSdkSrc)
 );
 check(
-  "Rust monitor disables HTTP 3xx redirect SSRF, blocks RFC1918/CGNAT/ULA IPs & supports graceful shutdown (DEEP-SEC-4/5)",
+  "Rust & Node.js monitors block HTTP 3xx redirects, RFC1918/CGNAT/ULA IPs & connect-time DNS Rebinding SSRF (DEEP-SEC-4 / FINAL-SEC-2)",
   /Policy::none\(\)/.test(rustMonitorSrc) &&
+  /struct SsrfSafeDnsResolver/.test(rustMonitorSrc) &&
+  /dns_resolver\(/.test(rustMonitorSrc) &&
   /is_forbidden_ipv4/.test(rustMonitorSrc) &&
   /is_forbidden_ipv6/.test(rustMonitorSrc) &&
-  /with_graceful_shutdown\(shutdown_signal\(\)\)/.test(rustMonitorSrc)
+  /with_graceful_shutdown\(shutdown_signal\(\)\)/.test(rustMonitorSrc) &&
+  /validateWebhookUrlSafe/.test(tsMonitorSrc) &&
+  /redirect:\s*"error"/.test(tsMonitorSrc) &&
+  /dns\.lookup/.test(tsMonitorSrc)
+);
+check(
+  "Rust & TypeScript HTTP adapters mask 500 internal RPC error details & validate BigInt inputs (FINAL-SEC-3)",
+  /fn internal_err\(/.test(rustAdapterSrc) &&
+  /Internal upstream verification error/.test(rustAdapterSrc) &&
+  /Internal upstream verification error/.test(adapterSrc) &&
+  /function parseUnsignedBigInt/.test(adapterSrc)
+);
+check(
+  "Supply-chain hardening: Dockerfile.rust-services defines HEALTHCHECK & package.json patches ws CVE-2026-140009 (FINAL-SEC-5)",
+  /HEALTHCHECK\s+/.test(rustDockerfileSrc) &&
+  /"ws":\s*">=8\.23\.0"/.test(pkgJsonSrc)
 );
 
 // Infrastructure invariants

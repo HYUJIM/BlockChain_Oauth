@@ -83,7 +83,10 @@ contract BesuDidVcRegistry is
     // DEEP-SEC-2: When true (production default), only DID_ADMIN accredited Trusted Issuers may create status lists or anchor VCs
     bool public override requireAccreditedIssuerForAnchoring;
 
-    uint256[39] private __gap;
+    // FINAL-SEC-1: Packed 256-bit slot-allocation bitmap preventing 2 credentials from colliding on the same statusListIndex
+    mapping(bytes32 => mapping(uint256 => uint256)) private _statusSlotAllocated;
+
+    uint256[38] private __gap;
 
     /// @custom:oz-upgrades-unsafe-allow constructor
     constructor() {
@@ -405,6 +408,10 @@ contract BesuDidVcRegistry is
             if (_getBitInternal(statusListId, statusListIndex)) {
                 revert OAuthErrors.InvalidRequest("status_slot_already_revoked");
             }
+            if (_isSlotAllocatedInternal(statusListId, statusListIndex)) {
+                revert OAuthErrors.InvalidRequest("status_slot_already_allocated");
+            }
+            _markSlotAllocatedInternal(statusListId, statusListIndex);
         }
 
         _credentials[credentialHash] = CredentialAnchorView({
@@ -575,6 +582,13 @@ contract BesuDidVcRegistry is
         return _getBitInternal(listId, index);
     }
 
+    function isStatusSlotAllocated(bytes32 listId, uint32 index) external view override returns (bool) {
+        StatusListView storage list = _statusLists[listId];
+        if (list.createdAt == 0) revert OAuthErrors.NotFound(listId);
+        if (index >= list.size) revert OAuthErrors.InvalidRequest("status_index_out_of_bounds");
+        return _isSlotAllocatedInternal(listId, index);
+    }
+
     function getStatusListWords(
         bytes32 listId,
         uint32 startWord,
@@ -673,6 +687,18 @@ contract BesuDidVcRegistry is
         } else {
             _statusWords[listId][wordIdx] &= ~mask;
         }
+    }
+
+    function _isSlotAllocatedInternal(bytes32 listId, uint32 index) internal view returns (bool) {
+        uint256 wordIdx = uint256(index) >> 8;
+        uint256 bitPos = uint256(index) & 255;
+        return ((_statusSlotAllocated[listId][wordIdx] >> bitPos) & 1) == 1;
+    }
+
+    function _markSlotAllocatedInternal(bytes32 listId, uint32 index) internal {
+        uint256 wordIdx = uint256(index) >> 8;
+        uint256 bitPos = uint256(index) & 255;
+        _statusSlotAllocated[listId][wordIdx] |= (uint256(1) << bitPos);
     }
 
     function _validateAsciiNonEmpty(string calldata val, uint256 maxLen) internal pure {

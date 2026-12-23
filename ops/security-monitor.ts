@@ -18,13 +18,17 @@
 import fs from "node:fs";
 import path from "node:path";
 import http from "node:http";
+import net from "node:net";
+import dns from "node:dns/promises";
 import { ethers } from "ethers";
 import { OnChainOAuthClient } from "../sdk/src/oauthClient";
 
 const METRICS_HOST = process.env.MONITOR_HOST ?? "127.0.0.1";
 const METRICS_PORT = Number(process.env.MONITOR_PORT ?? "9100");
 const POLL_MS = Number(process.env.MONITOR_POLL_MS ?? "3000");
-const WEBHOOK_URL = process.env.ALERT_WEBHOOK_URL ?? "";
+const WEBHOOK_URL = (process.env.ALERT_WEBHOOK_URL ?? "").trim();
+const WEBHOOK_BEARER = (process.env.ALERT_WEBHOOK_BEARER_TOKEN ?? "").trim();
+const ALLOW_PRIVATE_WEBHOOK = process.env.ALLOW_PRIVATE_WEBHOOK === "true";
 const ONCE_MODE = process.argv.includes("--once");
 
 const rootDir = path.resolve(__dirname, "..");
@@ -54,8 +58,73 @@ const metrics = {
   authLoginsTotal: 0,
   authRecoveriesTotal: 0,
   authFrozenAlertsTotal: 0,
+  vcAnchoredTotal: 0,
+  vcRevokedTotal: 0,
+  trustedIssuerUpdatesTotal: 0,
   lastBlockAdvancedAtMs: Date.now(),
 };
+
+function isForbiddenIpv4(ip: string, allowPrivate: boolean): boolean {
+  const parts = ip.split(".").map((x) => Number(x));
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+  const [a, b] = parts;
+  if (a === 0 || a === 169 && b === 254 || a >= 224) return true; // 0.0.0.0/8, IMDS 169.254/16, multicast/broadcast
+  const isPrivate = a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+  const isCgnat = a === 100 && b >= 64 && b <= 127;
+  if (!allowPrivate && (isPrivate || isCgnat)) return true;
+  return false;
+}
+
+function isForbiddenIp(rawIp: string, allowPrivate: boolean, allowLoopback: boolean): boolean {
+  const ip = rawIp.toLowerCase().replace(/^\[|\]$/g, "");
+  const mapped = ip.startsWith("::ffff:") ? ip.slice(7) : null;
+  if (mapped && net.isIPv4(mapped)) {
+    return mapped === "127.0.0.1" ? !allowLoopback : isForbiddenIpv4(mapped, allowPrivate);
+  }
+  if (net.isIPv4(ip)) {
+    if (ip.startsWith("127.")) return !allowLoopback;
+    return isForbiddenIpv4(ip, allowPrivate);
+  }
+  if (net.isIPv6(ip)) {
+    if (ip === "::1" || ip === "::" || ip.startsWith("fe80:") || ip.startsWith("ff")) return true;
+    if (!allowPrivate && (ip.startsWith("fc") || ip.startsWith("fd"))) return true;
+    return false;
+  }
+  return true;
+}
+
+/**
+ * FINAL-SEC-2: Full SSRF + DNS Rebinding guard for Node.js security monitor webhook delivery.
+ * Blocks non-HTTPS remote URLs, IMDS/RFC1918/CGNAT/ULA literals, DNS records resolving to forbidden IPs,
+ * and HTTP 3xx redirects (`redirect: "error"`).
+ */
+async function validateWebhookUrlSafe(rawUrl: string): Promise<void> {
+  const parsed = new URL(rawUrl);
+  const host = parsed.hostname.toLowerCase();
+  if (host === "metadata.google.internal" || host === "metadata.goog" || host.endsWith(".internal") || host.includes("169.254.")) {
+    throw new Error(`ALERT_WEBHOOK_URL targets forbidden metadata host: ${rawUrl}`);
+  }
+  const isLoopback = host === "localhost" || host === "127.0.0.1";
+  if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && isLoopback)) {
+    throw new Error(`ALERT_WEBHOOK_URL must use https:// (or loopback http://127.0.0.1 / http://localhost)`);
+  }
+  const unbracketed = host.replace(/^\[|\]$/g, "");
+  if (net.isIP(unbracketed)) {
+    if (isForbiddenIp(unbracketed, ALLOW_PRIVATE_WEBHOOK, isLoopback)) {
+      throw new Error(`ALERT_WEBHOOK_URL targets forbidden IP: ${unbracketed}`);
+    }
+    return;
+  }
+  const resolved = await dns.lookup(unbracketed, { all: true });
+  if (!resolved.length) {
+    throw new Error(`ALERT_WEBHOOK_URL host did not resolve: ${unbracketed}`);
+  }
+  for (const entry of resolved) {
+    if (isForbiddenIp(entry.address, ALLOW_PRIVATE_WEBHOOK, isLoopback)) {
+      throw new Error(`ALERT_WEBHOOK_URL DNS rebinding blocked: ${unbracketed} -> ${entry.address}`);
+    }
+  }
+}
 
 function appendAuditLog(alert: SecurityAlert) {
   fs.mkdirSync(logsDir, { recursive: true });
@@ -74,9 +143,14 @@ async function emitAlert(alert: SecurityAlert) {
 
   if (WEBHOOK_URL) {
     try {
+      await validateWebhookUrlSafe(WEBHOOK_URL);
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (WEBHOOK_BEARER) headers.Authorization = `Bearer ${WEBHOOK_BEARER}`;
       await fetch(WEBHOOK_URL, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        redirect: "error",
+        signal: AbortSignal.timeout(5000),
+        headers,
         body: JSON.stringify({
           text: `${tag}\n\`\`\`${JSON.stringify(alert.details, null, 2)}\`\`\``,
           alert,
@@ -133,11 +207,23 @@ function renderPrometheusMetrics(): string {
     "# HELP oauth_auth_frozen_alerts_total Total account freeze alerts observed",
     "# TYPE oauth_auth_frozen_alerts_total counter",
     `oauth_auth_frozen_alerts_total ${metrics.authFrozenAlertsTotal}`,
+    "# HELP oauth_vc_anchored_total Total W3C Verifiable Credentials anchored on Besu",
+    "# TYPE oauth_vc_anchored_total counter",
+    `oauth_vc_anchored_total ${metrics.vcAnchoredTotal}`,
+    "# HELP oauth_vc_revoked_total Total W3C Verifiable Credentials revoked on Besu",
+    "# TYPE oauth_vc_revoked_total counter",
+    `oauth_vc_revoked_total ${metrics.vcRevokedTotal}`,
+    "# HELP oauth_trusted_issuer_updates_total Total W3C Trusted Issuer accreditation updates",
+    "# TYPE oauth_trusted_issuer_updates_total counter",
+    `oauth_trusted_issuer_updates_total ${metrics.trustedIssuerUpdatesTotal}`,
     "",
   ].join("\n");
 }
 
 async function main() {
+  if (WEBHOOK_URL) {
+    await validateWebhookUrlSafe(WEBHOOK_URL);
+  }
   const sdk = new OnChainOAuthClient();
   const watchedContracts = [
     { name: "OAuthTokenManager", address: sdk.manifest.contracts.OAuthTokenManager, iface: sdk.tokenManager.interface },
@@ -148,6 +234,13 @@ async function main() {
     { name: "OnChainIdentityRegistry", address: sdk.manifest.contracts.OnChainIdentityRegistry, iface: sdk.identityRegistry.interface },
     { name: "OnChainSessionManager", address: sdk.manifest.contracts.OnChainSessionManager, iface: sdk.sessionManager.interface },
   ];
+  if (sdk.didVcRegistry && sdk.manifest.contracts.BesuDidVcRegistry) {
+    watchedContracts.push({
+      name: "BesuDidVcRegistry",
+      address: sdk.manifest.contracts.BesuDidVcRegistry,
+      iface: sdk.didVcRegistry.interface,
+    });
+  }
   const byAddress = new Map(watchedContracts.map((c) => [c.address.toLowerCase(), c]));
   const addresses = watchedContracts.map((c) => c.address);
 
@@ -328,6 +421,28 @@ async function main() {
             newEpoch: parsed.args.newEpoch?.toString(),
           },
         });
+      } else if (name === "CredentialAnchored") {
+        metrics.vcAnchoredTotal += 1;
+      } else if (name === "CredentialRevoked") {
+        metrics.vcRevokedTotal += 1;
+        await emitAlert({
+          timestamp: new Date().toISOString(),
+          severity: "HIGH",
+          event: "BesuDidVcRegistry.CredentialRevoked",
+          blockNumber: log.blockNumber,
+          txHash: log.transactionHash,
+          details: { credentialHash: parsed.args.credentialHash, revokedBy: parsed.args.revokedBy },
+        });
+      } else if (name === "TrustedIssuerUpdated" || name === "AnchoringPolicyUpdated") {
+        if (name === "TrustedIssuerUpdated") metrics.trustedIssuerUpdatesTotal += 1;
+        await emitAlert({
+          timestamp: new Date().toISOString(),
+          severity: "CRITICAL",
+          event: `BesuDidVcRegistry.${name}`,
+          blockNumber: log.blockNumber,
+          txHash: log.transactionHash,
+          details: { updatedBy: parsed.args.updatedBy },
+        });
       }
     }
 
@@ -343,19 +458,26 @@ async function main() {
   }
 
   const metricsServer = http.createServer((req, res) => {
+    const baseHeaders = {
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+      "X-Frame-Options": "DENY",
+    };
     if (req.url === "/metrics") {
-      res.writeHead(200, { "Content-Type": "text/plain; version=0.0.4; charset=utf-8" });
+      res.writeHead(200, { ...baseHeaders, "Content-Type": "text/plain; version=0.0.4; charset=utf-8" });
       res.end(renderPrometheusMetrics());
       return;
     }
     if (req.url === "/health") {
-      res.writeHead(200, { "Content-Type": "application/json" });
+      res.writeHead(200, { ...baseHeaders, "Content-Type": "application/json" });
       res.end(JSON.stringify({ status: "ok", blockHeight: metrics.blockHeight, breaches: metrics.refreshBreachesTotal }));
       return;
     }
-    res.writeHead(404);
+    res.writeHead(404, baseHeaders);
     res.end("not found");
   });
+  metricsServer.headersTimeout = 10_000;
+  metricsServer.requestTimeout = 15_000;
 
   metricsServer.listen(METRICS_PORT, METRICS_HOST, () => {
     console.log(`[security-monitor] Running continuous watch (poll=${POLL_MS}ms)`);
