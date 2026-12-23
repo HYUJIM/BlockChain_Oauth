@@ -70,5 +70,5 @@ docker run --rm --network host \
   -v "$(pwd)/deployments:/app/deployments:ro" \
   -e BESU_RPC_URLS=http://127.0.0.1:8545 \
   -e BESU_WS_URL=ws://127.0.0.1:8546 \
-  ghcr.io/hyujim/blockchain-oauth-rust-services:1.0.0
+  ghcr.io/hyujim/blockchain-oauth-rust-services:2.0.0
 ```

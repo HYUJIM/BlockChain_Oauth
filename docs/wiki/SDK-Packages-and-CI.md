@@ -6,7 +6,7 @@ All release artifacts and packages are published automatically via GitHub Action
 
 ## 1. TypeScript SDK Package (`@hyujim/blockchain-oauth-sdk`)
 
-Published to **GitHub Packages npm Registry** (`sdk/package.json`). Includes compiled JS, TypeScript `.d.ts` declarations, and ABI JSON files for all 12 smart contracts (`35.3 kB`, **zero dev private keys** — `devKeyring.ts` and `cli.ts` are excluded and verified at build time).
+Published to **GitHub Packages npm Registry** (`sdk/package.json`). Includes compiled JS, TypeScript `.d.ts` declarations, full W3C DID/VC/VP & Bitstring Status List v1.0 support (`w3c.ts`), and ABI JSON files for all 13 smart contracts (**zero dev private keys** — `devKeyring.ts` and `cli.ts` are excluded and verified at build time).
 
 ### Installation
 
@@ -55,12 +55,12 @@ Both images are built natively on `ubuntu-24.04` (`linux/amd64`) and `ubuntu-24.
 
 | Image | Architectures | Runtime User | Contents |
 |---|---|---|---|
-| `ghcr.io/hyujim/blockchain-oauth-rust-services:1.0.0` (`:latest`) | `linux/amd64`, `linux/arm64` | `oauth` (`UID 10001`) | `rust-oauth-adapter`, `rust-security-monitor`, `rust-storage-gc` |
-| `ghcr.io/hyujim/blockchain-oauth-deployer:1.0.0` (`:latest`) | `linux/amd64`, `linux/arm64` | `node` (`UID 1000`) | Pre-compiled Solidity `0.8.28` UUPS deployer + `wait-for-network.mjs` |
+| `ghcr.io/hyujim/blockchain-oauth-rust-services:2.0.0` (`:latest`) | `linux/amd64`, `linux/arm64` | `oauth` (`UID 10001`) | `rust-oauth-adapter`, `rust-security-monitor`, `rust-storage-gc` |
+| `ghcr.io/hyujim/blockchain-oauth-deployer:2.0.0` (`:latest`) | `linux/amd64`, `linux/arm64` | `node` (`UID 1000`) | Pre-compiled Solidity `0.8.28` UUPS deployer (incl. `BesuDidVcRegistry`) + `wait-for-network.mjs` |
 
 ```bash
-docker pull ghcr.io/hyujim/blockchain-oauth-rust-services:1.0.0
-docker pull ghcr.io/hyujim/blockchain-oauth-deployer:1.0.0
+docker pull ghcr.io/hyujim/blockchain-oauth-rust-services:2.0.0
+docker pull ghcr.io/hyujim/blockchain-oauth-deployer:2.0.0
 ```
 
 ---
@@ -78,6 +78,6 @@ Served over HTTPS at `https://localhost:8443/dashboard/` with zero inline script
 
 | Workflow | File | Triggers | What It Verifies / Publishes |
 |---|---|---|---|
-| **Multi-Distro Linux CI & Live Besu E2E** | `.github/workflows/ci.yml` | Push / PR to `main` | 5 Linux containers (**Ubuntu 22.04**, **Ubuntu 24.04**, **Debian 12**, **Kali Rolling**, **Rocky Linux 9**): bash syntax, OpenSSL ECDSA P-256 TLS certs, plain + AES-256-CBC encrypted backup roundtrip, `solc 0.8.28`, `tsc --noEmit`, 179 static checks, 22 unit/fuzz/red-team tests + **2 Live Besu QBFT E2E hosts** (`ubuntu-22.04`, `ubuntu-24.04`) incl. HA/BFT failover, Rocky/Kali live TLS 1.3 interop, CLI demo, Rust 3-binary build/GC/monitor/benchmark, and `DEPLOY_MODE=prod` genesis validation. |
+| **Multi-Distro Linux CI & Live Besu E2E** | `.github/workflows/ci.yml` | Push / PR to `main` | 5 Linux containers (**Ubuntu 22.04**, **Ubuntu 24.04**, **Debian 12**, **Kali Rolling**, **Rocky Linux 9**): bash syntax, OpenSSL ECDSA P-256 TLS certs, plain + AES-256-CBC encrypted backup roundtrip, `solc 0.8.28`, `tsc --noEmit`, 208 static checks, 27 unit/fuzz/red-team/W3C tests + **2 Live Besu QBFT E2E hosts** (`ubuntu-22.04`, `ubuntu-24.04`) incl. HA/BFT failover, Helm `lint --strict`, `promtool` validation, Rocky/Kali live TLS 1.3 interop, CLI demo, Rust 3-binary build/GC/monitor/benchmark, and `DEPLOY_MODE=prod` genesis validation. |
 | **Publish GitHub Packages** | `.github/workflows/packages.yml` | Release published / manual `workflow_dispatch` | Publishes `@hyujim/blockchain-oauth-sdk` (npm) + native `amd64`/`arm64` `blockchain-oauth-rust-services` & `blockchain-oauth-deployer` images to GHCR. |
 | **Sync Wiki** | `.github/workflows/wiki-sync.yml` | Push to `docs/wiki/**` on `main` / manual `workflow_dispatch` | Automatically mirrors `docs/wiki/` Markdown pages to the GitHub Repository Wiki. |

@@ -21,7 +21,7 @@ spec:
             autoPrune: true
           - env: prod
             namespace: blockchain-oauth-prod
-            revision: v1.0.0
+            revision: v2.0.0
             valuesFile: values-prod.yaml
             autoPrune: false
   template:

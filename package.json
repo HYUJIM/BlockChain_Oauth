@@ -1,6 +1,6 @@
 {
   "name": "blockchain-oauth2",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "description": "100% On-Chain OAuth 2.0 (RFC 6749/7636/7662/7009/8414/8628/9449/9700) on an automated Hyperledger Besu QBFT private blockchain network",
   "private": true,
   "scripts": {

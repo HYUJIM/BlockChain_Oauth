@@ -1,6 +1,6 @@
 # BlockChain OAuth — 100% On-Chain OIDC Login & OAuth 2.0 on Hyperledger Besu QBFT
 
-Welcome to the official **BlockChain OAuth** Wiki (`v1.0.0`).
+Welcome to the official **BlockChain OAuth** Wiki (`v2.0.0`).
 
 **BlockChain OAuth** is a production-hardened, **100% on-chain OAuth 2.0 and OpenID Connect (OIDC) authentication & authorization platform** built exclusively on a self-contained **4-Validator Hyperledger Besu QBFT private blockchain** (`Chain ID 13370`, Zero-Gas, Osaka EVM with native EIP-7951 P-256 precompile) and **ERC-1967 UUPS upgradeable smart contracts** — with **zero centralized identity database, zero server-side token store, and zero embedded private keys**.
 
@@ -16,7 +16,7 @@ Welcome to the official **BlockChain OAuth** Wiki (`v1.0.0`).
 | **W3C Blockchain Standards, Login & OIDC** | Full **W3C DID Core v1.0 & DID Resolution v1** (`GET /did/...`, CAIP-10 `blockchainAccountId`, RFC 7517 P-256 Passkey `JsonWebKey2020`, §7.1.2 `deactivated:true`), **W3C Verifiable Credentials v2.0** (`POST /w3c/credentials/verify` with live on-chain revocation), **W3C WebAuthn Level 3 §7.2** (`secp256r1` P-256, `rpIdHash`, `UV=1`, `crossOrigin:false`, HTTPS/loopback `origin`), **SIWE/EIP-712**, **Dual-Factor MFA (`AAL3`)**, **O(1) Global Logout**, **M-of-N Social Recovery + Timelock**, and single-RPC atomic OIDC UserInfo. |
 | **Governance & Privacy** | All 6 core UUPS proxies owned by M-of-N `OAuthMultisig` + self-administered `OAuthTimelock`; deployer EOA permanently renounced. Emergency `GUARDIAN_ROLE` for immediate pause/freeze/revoke. Zero-PII `SampleResourceVault` with **AES-256-GCM**, bounded 1,000-slot telemetry ring buffer & GDPR `eraseOwnData()`. |
 | **Rust Edge Services** | Ultra-lightweight (`~4 MB` binaries, `~7 MB` RSS) **Rust `axum` + `alloy`** suite: stateless W3C DID/VC + OIDC/OAuth HTTP adapter (zero-copy `AxumBytes` cache, **Singleflight** stampede coalescing, WS `newHeads` push sync, multi-RPC failover, uncached PoP), 24/7 SSRF-hardened security monitor, and incremental 64-way concurrent 0-ETH storage GC. |
-| **Distribution & Multi-Distro CI** | Verified across **Ubuntu 22.04/24.04, Debian 12, Kali Linux Rolling, and Rocky Linux 9**. Published as GitHub Release [`v1.0.0`](https://github.com/HYUJIM/BlockChain_Oauth/releases/tag/v1.0.0), npm SDK `@hyujim/blockchain-oauth-sdk`, and multi-arch (`linux/amd64`, `linux/arm64`) GHCR Docker images. |
+| **Distribution & Multi-Distro CI** | Verified across **Ubuntu 22.04/24.04, Debian 12, Kali Linux Rolling, and Rocky Linux 9**. Published as GitHub Release [`v2.0.0`](https://github.com/HYUJIM/BlockChain_Oauth/releases/tag/v2.0.0), npm SDK `@hyujim/blockchain-oauth-sdk@2.0.0`, Helm chart `blockchain-oauth-2.0.0`, and multi-arch (`linux/amd64`, `linux/arm64`) GHCR Docker images. |
 
 ---
 

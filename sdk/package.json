@@ -1,7 +1,7 @@
 {
   "name": "@hyujim/blockchain-oauth-sdk",
-  "version": "1.0.0",
-  "description": "TypeScript SDK & Contract ABIs for 100% On-Chain OIDC Login, WebAuthn Passkey (P-256), Social Recovery & OAuth 2.0 on Hyperledger Besu QBFT",
+  "version": "2.0.0",
+  "description": "TypeScript SDK & Contract ABIs for 100% On-Chain OIDC Login, W3C DID/VC/VP, WebAuthn Passkey (P-256), Social Recovery & OAuth 2.0 on Hyperledger Besu QBFT",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "exports": {
@@ -35,6 +35,8 @@
     "besu",
     "qbft",
     "did",
+    "verifiable-credentials",
+    "w3c",
     "ethereum"
   ],
   "license": "MIT",
