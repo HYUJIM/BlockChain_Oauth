@@ -281,4 +281,196 @@ describe("W3C DID Core v1.0, VCDM v2.0, VP v2.0, Bitstring Status List v1.0 & Be
     expect(expiredVp.verified).to.equal(false);
     expect(expiredVp.reason).to.equal("vp_expired");
   });
+
+  it("4. DEEP-SEC-1 Red-Team: Post-Dated validFrom W3C VC Anchored Before Freeze+Unfreeze MUST Stay Permanently Invalid", async function () {
+    const { admin, guardian, issuer, holder, identityRegistry, didVcRegistry, clientMock, chainId } =
+      await deployW3cFixture();
+
+    await didVcRegistry.connect(admin).setTrustedIssuer(issuer.address, true, "Besu Trust Anchor", "");
+    const blk = await ethers.provider.getBlock("latest");
+    const nowTs = Number(blk!.timestamp);
+    const futureValidFrom = nowTs + 600;
+    const futureValidUntil = nowTs + 3600;
+
+    // Compromised issuer pre-signs & anchors a post-dated VC (validFrom = now + 600)
+    const issuerDid = `did:besu:${chainId}:${issuer.address.toLowerCase()}`;
+    const subjectDid = `did:besu:${chainId}:${holder.address.toLowerCase()}`;
+    const holderId = await identityRegistry.getIdentityIdByOwner(holder.address);
+    const vcId = `urn:uuid:postdated-${Date.now()}`;
+    const proofValue = await issuer.signTypedData(
+      {
+        name: "OnChainVerifiableCredential",
+        version: "2.0",
+        chainId,
+        verifyingContract: await identityRegistry.getAddress(),
+      },
+      {
+        VerifiableCredential: [
+          { name: "id", type: "string" },
+          { name: "issuerDid", type: "string" },
+          { name: "subjectDid", type: "string" },
+          { name: "identityId", type: "bytes32" },
+          { name: "handle", type: "string" },
+          { name: "roles", type: "uint256" },
+          { name: "validFrom", type: "uint64" },
+          { name: "validUntil", type: "uint64" },
+        ],
+      },
+      {
+        id: vcId,
+        issuerDid,
+        subjectDid,
+        identityId: holderId,
+        handle: "holder_alice",
+        roles: 0n,
+        validFrom: BigInt(futureValidFrom),
+        validUntil: BigInt(futureValidUntil),
+      }
+    );
+
+    const postDatedVc = {
+      "@context": ["https://www.w3.org/ns/credentials/v2"],
+      id: vcId,
+      type: ["VerifiableCredential", "OnChainIdentityCredential"],
+      issuer: issuerDid,
+      validFrom: new Date(futureValidFrom * 1000).toISOString(),
+      validUntil: new Date(futureValidUntil * 1000).toISOString(),
+      credentialSubject: {
+        id: subjectDid,
+        identityId: holderId,
+        handle: "holder_alice",
+        roles: "0",
+        chainId,
+      },
+      credentialStatus: {
+        id: `evm:${chainId}:${await didVcRegistry.getAddress()}#postdated`,
+        type: "OnChainIdentityRegistryStatus2026" as const,
+        chainId,
+        registryContract: await identityRegistry.getAddress(),
+        didVcRegistryContract: await didVcRegistry.getAddress(),
+      },
+      proof: {
+        type: "EthereumEip712Signature2021" as const,
+        created: new Date(nowTs * 1000).toISOString(),
+        proofPurpose: "assertionMethod" as const,
+        verificationMethod: `${issuerDid}#controller-key`,
+        eip712Domain: {
+          name: "OnChainVerifiableCredential" as const,
+          version: "2.0" as const,
+          chainId,
+          verifyingContract: await identityRegistry.getAddress(),
+        },
+        proofValue,
+      },
+    };
+
+    const credHash = computeCredentialHash(postDatedVc);
+    await didVcRegistry
+      .connect(issuer)
+      .anchorCredential(
+        credHash,
+        holder.address,
+        DEFAULT_VC_SCHEMA_HASH,
+        futureValidFrom,
+        futureValidUntil,
+        ethers.ZeroHash,
+        0
+      );
+
+    // At now + 30s, Guardian detects compromise, freezes issuer, then admin unfreezes (lastSecurityResetAt = now + 30s)
+    await time.increase(30);
+    const issuerId = await identityRegistry.getIdentityIdByOwner(issuer.address);
+    await identityRegistry.connect(guardian).setAccountFrozen(issuerId, true);
+    await identityRegistry.connect(admin).setAccountFrozen(issuerId, false);
+
+    // Fast-forward past validFrom (+700s): pre-freeze post-dated VC MUST STILL BE INVALID!
+    await time.increase(700);
+    const onChainCheck = await didVcRegistry.verifyCredentialAnchor(credHash);
+    expect(onChainCheck.anchored).to.equal(true);
+    expect(onChainCheck.issuerUsable).to.equal(false);
+    expect(onChainCheck.valid).to.equal(false);
+
+    const sdkCheck = await verifyOnChainVerifiableCredential(clientMock, postDatedVc, { requireAnchored: true });
+    expect(sdkCheck.verified).to.equal(false);
+    expect(sdkCheck.reason).to.equal("issuer_revoked_or_frozen_on_chain");
+  });
+
+  it("5. DEEP-SEC-2 Red-Team: Zero-Gas Anonymous Storage-Bloat DoS Defense, Accredited Policy, Bulk DID Wipe & VC GC", async function () {
+    const { admin, guardian, issuer, holder, attacker, didVcRegistry } = await deployW3cFixture();
+    const anonEoa = (await ethers.getSigners())[5];
+
+    const key1 = ethers.keccak256(ethers.toUtf8Bytes("anon-key-1"));
+    const svc1 = ethers.keccak256(ethers.toUtf8Bytes("anon-svc-1"));
+    const listAnon = ethers.keccak256(ethers.toUtf8Bytes("anon-list"));
+    const credAnon = ethers.keccak256(ethers.toUtf8Bytes("anon-cred"));
+    const nowTs = Number((await ethers.provider.getBlock("latest"))!.timestamp);
+
+    // 1) Unregistered 0-ETH EOA MUST be blocked from all storage-allocating DID/VC writes!
+    await expect(
+      didVcRegistry.connect(anonEoa).addVerificationMethod(key1, "Multikey", "z6MkTest", 1)
+    ).to.be.reverted;
+    await expect(
+      didVcRegistry.connect(anonEoa).setServiceEndpoint(svc1, "DIDCommMessaging", "https://spam.example")
+    ).to.be.reverted;
+    await expect(
+      didVcRegistry.connect(anonEoa).createStatusList(listAnon, 0, 1024)
+    ).to.be.reverted;
+    await expect(
+      didVcRegistry
+        .connect(anonEoa)
+        .anchorCredential(credAnon, holder.address, DEFAULT_VC_SCHEMA_HASH, nowTs, nowTs + 600, ethers.ZeroHash, 0)
+    ).to.be.reverted;
+
+    // 2) Enable strict production accredited-issuer policy -> registered non-accredited attacker blocked, accredited issuer allowed
+    await expect(didVcRegistry.connect(attacker).setAnchoringPolicy(true)).to.be.reverted;
+    await didVcRegistry.connect(admin).setAnchoringPolicy(true);
+    expect(await didVcRegistry.requireAccreditedIssuerForAnchoring()).to.equal(true);
+    await didVcRegistry.connect(admin).setTrustedIssuer(issuer.address, true, "Accredited Issuer", "");
+
+    await expect(
+      didVcRegistry.connect(attacker).createStatusList(listAnon, 0, 1024)
+    ).to.be.reverted;
+    await expect(
+      didVcRegistry
+        .connect(attacker)
+        .anchorCredential(credAnon, holder.address, DEFAULT_VC_SCHEMA_HASH, nowTs, nowTs + 600, ethers.ZeroHash, 0)
+    ).to.be.reverted;
+
+    // Anchoring an already-expired credential MUST revert
+    await expect(
+      didVcRegistry
+        .connect(issuer)
+        .anchorCredential(credAnon, holder.address, DEFAULT_VC_SCHEMA_HASH, nowTs - 200, nowTs - 10, ethers.ZeroHash, 0)
+    ).to.be.reverted;
+
+    // 3) Bulk emergency wipe of all custom DID verification methods by Guardian in 1 tx
+    const hk1 = ethers.keccak256(ethers.toUtf8Bytes("holder-k1"));
+    const hk2 = ethers.keccak256(ethers.toUtf8Bytes("holder-k2"));
+    await didVcRegistry.connect(holder).addVerificationMethod(hk1, "Multikey", "z6MkOne", 1);
+    await didVcRegistry.connect(holder).addVerificationMethod(hk2, "Multikey", "z6MkTwo", 2);
+    await expect(didVcRegistry.connect(attacker).revokeAllVerificationMethods(holder.address)).to.be.reverted;
+    await didVcRegistry.connect(guardian).revokeAllVerificationMethods(holder.address);
+    const methodsAfter = await didVcRegistry.getVerificationMethods(holder.address);
+    expect(methodsAfter.length).to.equal(2);
+    expect(methodsAfter.every((m) => !m.active)).to.equal(true);
+
+    // 4) Permissionless VC Storage GC: prunes expired active VCs while permanently preserving REVOKED tombstones!
+    const hExpire = ethers.keccak256(ethers.toUtf8Bytes("vc-will-expire"));
+    const hRevoked = ethers.keccak256(ethers.toUtf8Bytes("vc-revoked-tombstone"));
+    await didVcRegistry
+      .connect(issuer)
+      .anchorCredential(hExpire, holder.address, DEFAULT_VC_SCHEMA_HASH, nowTs, nowTs + 120, ethers.ZeroHash, 0);
+    await didVcRegistry
+      .connect(issuer)
+      .anchorCredential(hRevoked, holder.address, DEFAULT_VC_SCHEMA_HASH, nowTs, nowTs + 120, ethers.ZeroHash, 0);
+    await didVcRegistry.connect(issuer).revokeCredential(hRevoked, ethers.keccak256(ethers.toUtf8Bytes("BREACH")));
+
+    await time.increase(200);
+    await didVcRegistry.connect(anonEoa).pruneExpiredCredentials([hExpire, hRevoked]);
+
+    // Expired active VC reclaimed from state; REVOKED tombstone preserved permanently!
+    await expect(didVcRegistry.getCredentialAnchor(hExpire)).to.be.reverted;
+    const revAnchor = await didVcRegistry.getCredentialAnchor(hRevoked);
+    expect(Number(revAnchor.status)).to.equal(3);
+  });
 });

@@ -11,7 +11,7 @@ use axum::{
 use base64::Engine as _;
 use blockchain_oauth_rust_services::{
     format_did, keccak256_str, load_manifest, parse_address, parse_b256, parse_bytes4,
-    parse_hex_bytes, parse_u256_value, parse_u64_value, resolve_rpc_urls,
+    parse_hex_bytes, parse_u256_value, parse_u64_value, resolve_rpc_urls, shutdown_signal,
     spawn_ws_new_heads_watcher, DeploymentManifest, IBesuDidVcRegistryView,
     IOAuthAuthorizationServerView, IOAuthTokenManagerView, IOnChainIdentityRegistryView,
     IOnChainSessionManagerView, OidcClaims, PopAssertion, RpcClient, SessionPopAssertion,
@@ -28,6 +28,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::OnceCell;
+use tower::limit::ConcurrencyLimitLayer;
+use tower_http::compression::predicate::{NotForContentType, Predicate, SizeAbove};
+use tower_http::compression::CompressionLayer;
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::timeout::TimeoutLayer;
 
@@ -50,7 +53,8 @@ struct AppState {
     cache_enabled: bool,
     ws_enabled: bool,
     current_block: Arc<AtomicU64>,
-    // PERF-OPT-1: Zero-copy refcounted `AxumBytes` cache + Singleflight stampede coalescer
+    current_block_timestamp: Arc<AtomicU64>,
+    // PERF-OPT-1 + DEEP-PERF-1: Zero-copy refcounted `AxumBytes` cache + Singleflight stampede coalescer
     // (RUST-SEC-1: NEVER caches PoP endpoints!)
     block_cache: Arc<DashMap<String, AxumBytes>>,
     inflight_cache: Arc<DashMap<String, SingleflightCell>>,
@@ -66,6 +70,22 @@ struct AppState {
 }
 
 impl AppState {
+    /// DEEP-PERF-2: Zero-RPC finalized QBFT block timestamp sourced from WS `newHeads` + fallback poller.
+    async fn cached_block_timestamp(&self) -> Result<u64, String> {
+        let ts = self.current_block_timestamp.load(Ordering::Relaxed);
+        if self.cache_enabled && ts > 0 {
+            return Ok(ts);
+        }
+        let (blk, fresh_ts) = self.rpc.block_number_and_timestamp().await?;
+        if blk > 0 {
+            self.current_block.store(blk, Ordering::Relaxed);
+        }
+        if fresh_ts > 0 {
+            self.current_block_timestamp.store(fresh_ts, Ordering::Relaxed);
+        }
+        Ok(fresh_ts)
+    }
+
     async fn cached_json<F, Fut>(
         &self,
         cache_key: &str,
@@ -134,6 +154,19 @@ fn bytes_response(status: StatusCode, body: AxumBytes, content_type: &'static st
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     h.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    // DEEP-SEC-3: Native HTTP security headers (eliminates Ingress configuration-snippet dependency)
+    h.insert(
+        header::STRICT_TRANSPORT_SECURITY,
+        HeaderValue::from_static("max-age=31536000; includeSubDomains"),
+    );
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'; frame-ancestors 'none'"),
+    );
+    h.insert(
+        header::HeaderName::from_static("permissions-policy"),
+        HeaderValue::from_static("camera=(), geolocation=(), microphone=()"),
+    );
     h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     h.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
@@ -369,6 +402,7 @@ async fn handle_discovery(State(state): State<Arc<AppState>>) -> Response {
 }
 
 /// W3C DID Core v1.0 & DID Resolution v1 (`GET /did/{*did}`)
+/// DEEP-PERF-1: Block-synced Zero-Copy `AxumBytes` + Singleflight cache (flushed instantly on WS `newHeads`).
 async fn handle_resolve_did(
     State(state): State<Arc<AppState>>,
     AxumPath(raw_did): AxumPath<String>,
@@ -396,320 +430,342 @@ async fn handle_resolve_did(
         }
     };
 
-    let contexts = json!([
-        "https://www.w3.org/ns/did/v1",
-        "https://w3id.org/security/suites/jws-2020/v1",
-        "https://w3id.org/security/suites/secp256k1recovery-2020/v2",
-        "https://w3id.org/security/multikey/v1"
-    ]);
+    let cache_key = format!("did:{}", raw_did.trim().to_ascii_lowercase());
+    let res = state
+        .cached_json(&cache_key, || async {
+            let contexts = json!([
+                "https://www.w3.org/ns/did/v1",
+                "https://w3id.org/security/suites/jws-2020/v1",
+                "https://w3id.org/security/suites/secp256k1recovery-2020/v2",
+                "https://w3id.org/security/multikey/v1"
+            ]);
 
-    let (identity_id, fallback_addr): (B256, Option<Address>) = match &parsed {
-        ParsedDid::Handle(h) => {
-            let call = IOnChainIdentityRegistryView::getIdentityIdByHandleCall { handle: h.clone() }.abi_encode();
-            match state.rpc.eth_call(state.identity_registry, &call).await {
-                Ok(raw) => {
+            let (identity_id, fallback_addr): (B256, Option<Address>) = match &parsed {
+                ParsedDid::Handle(h) => {
+                    let call = IOnChainIdentityRegistryView::getIdentityIdByHandleCall { handle: h.clone() }.abi_encode();
+                    let raw = state.rpc.eth_call(state.identity_registry, &call).await?;
                     let id = IOnChainIdentityRegistryView::getIdentityIdByHandleCall::abi_decode_returns(&raw)
                         .unwrap_or(B256::ZERO);
                     if id == B256::ZERO {
-                        let body = serde_json::to_vec(&json!({
-                            "@context": "https://w3id.org/did-resolution/v1",
-                            "didDocument": null,
-                            "didResolutionMetadata": { "error": "notFound", "message": "Handle not registered" },
-                            "didDocumentMetadata": {}
-                        }))
-                        .unwrap_or_default();
-                        return bytes_response(StatusCode::NOT_FOUND, AxumBytes::from(body), W3C_DID_RESOLUTION_CT);
+                        return Ok((
+                            StatusCode::NOT_FOUND,
+                            json!({
+                                "@context": "https://w3id.org/did-resolution/v1",
+                                "didDocument": null,
+                                "didResolutionMetadata": { "error": "notFound", "message": "Handle not registered" },
+                                "didDocumentMetadata": {}
+                            }),
+                        ));
                     }
                     (id, None)
                 }
-                Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e),
-            }
-        }
-        ParsedDid::IdentityId(id) => (*id, None),
-        ParsedDid::Address(addr) => {
-            let call = IOnChainIdentityRegistryView::getIdentityIdByOwnerCall { owner: *addr }.abi_encode();
-            match state.rpc.eth_call(state.identity_registry, &call).await {
-                Ok(raw) => {
+                ParsedDid::IdentityId(id) => (*id, None),
+                ParsedDid::Address(addr) => {
+                    let call = IOnChainIdentityRegistryView::getIdentityIdByOwnerCall { owner: *addr }.abi_encode();
+                    let raw = state.rpc.eth_call(state.identity_registry, &call).await?;
                     let id = IOnChainIdentityRegistryView::getIdentityIdByOwnerCall::abi_decode_returns(&raw)
                         .unwrap_or(B256::ZERO);
                     (id, Some(*addr))
                 }
-                Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e),
-            }
-        }
-    };
-
-    if identity_id != B256::ZERO {
-        let id_call = IOnChainIdentityRegistryView::getIdentityCall { identityId: identity_id }.abi_encode();
-        let id_view = match state.rpc.eth_call(state.identity_registry, &id_call).await {
-            Ok(raw) => match IOnChainIdentityRegistryView::getIdentityCall::abi_decode_returns(&raw) {
-                Ok(v) => v,
-                Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e.to_string()),
-            },
-            Err(_) => {
-                let body = serde_json::to_vec(&json!({
-                    "@context": "https://w3id.org/did-resolution/v1",
-                    "didDocument": null,
-                    "didResolutionMetadata": { "error": "notFound", "message": "Identity ID not found" },
-                    "didDocumentMetadata": {}
-                }))
-                .unwrap_or_default();
-                return bytes_response(StatusCode::NOT_FOUND, AxumBytes::from(body), W3C_DID_RESOLUTION_CT);
-            }
-        };
-
-        let owner = id_view.owner;
-        let checksum_addr = owner.to_checksum(None);
-        let canonical_did = format_did(chain_id, owner);
-
-        if !id_view.active || id_view.frozen {
-            let doc_id = if matches!(parsed, ParsedDid::IdentityId(_)) {
-                raw_did.trim().to_string()
-            } else {
-                canonical_did
             };
-            let body = serde_json::to_vec(&json!({
-                "@context": "https://w3id.org/did-resolution/v1",
-                "didDocument": { "@context": contexts, "id": doc_id },
-                "didResolutionMetadata": { "contentType": "application/did+ld+json" },
-                "didDocumentMetadata": {
-                    "created": unix_to_iso8601(id_view.createdAt),
-                    "updated": unix_to_iso8601(id_view.updatedAt),
-                    "deactivated": true,
-                    "versionId": id_view.recoveryEpoch.to_string()
+
+            if identity_id != B256::ZERO {
+                let id_call = IOnChainIdentityRegistryView::getIdentityCall { identityId: identity_id }.abi_encode();
+                let id_view = match state.rpc.eth_call(state.identity_registry, &id_call).await {
+                    Ok(raw) => IOnChainIdentityRegistryView::getIdentityCall::abi_decode_returns(&raw)
+                        .map_err(|e| e.to_string())?,
+                    Err(_) => {
+                        return Ok((
+                            StatusCode::NOT_FOUND,
+                            json!({
+                                "@context": "https://w3id.org/did-resolution/v1",
+                                "didDocument": null,
+                                "didResolutionMetadata": { "error": "notFound", "message": "Identity ID not found" },
+                                "didDocumentMetadata": {}
+                            }),
+                        ));
+                    }
+                };
+
+                let owner = id_view.owner;
+                let checksum_addr = owner.to_checksum(None);
+                let canonical_did = format_did(chain_id, owner);
+
+                if !id_view.active || id_view.frozen {
+                    let doc_id = if matches!(parsed, ParsedDid::IdentityId(_)) {
+                        raw_did.trim().to_string()
+                    } else {
+                        canonical_did
+                    };
+                    return Ok((
+                        StatusCode::OK,
+                        json!({
+                            "@context": "https://w3id.org/did-resolution/v1",
+                            "didDocument": { "@context": contexts, "id": doc_id },
+                            "didResolutionMetadata": { "contentType": "application/did+ld+json" },
+                            "didDocumentMetadata": {
+                                "created": unix_to_iso8601(id_view.createdAt),
+                                "updated": unix_to_iso8601(id_view.updatedAt),
+                                "deactivated": true,
+                                "versionId": id_view.recoveryEpoch.to_string()
+                            }
+                        }),
+                    ));
                 }
-            }))
-            .unwrap_or_default();
-            return bytes_response(StatusCode::OK, AxumBytes::from(body), W3C_DID_RESOLUTION_CT);
-        }
 
-        let pk_ids_call = IOnChainIdentityRegistryView::getPasskeyIdsCall { identityId: identity_id }.abi_encode();
-        let pk_ids = match state.rpc.eth_call(state.identity_registry, &pk_ids_call).await {
-            Ok(raw) => IOnChainIdentityRegistryView::getPasskeyIdsCall::abi_decode_returns(&raw).unwrap_or_default(),
-            Err(_) => Vec::new(),
-        };
+                // DEEP-PERF-1: Skip getPasskeyIds when activePasskeyCount == 0 & parallelize with BesuDidVcRegistry!
+                let pk_ids_fut = async {
+                    if id_view.activePasskeyCount == 0 {
+                        return Vec::new();
+                    }
+                    let pk_ids_call = IOnChainIdentityRegistryView::getPasskeyIdsCall { identityId: identity_id }.abi_encode();
+                    match state.rpc.eth_call(state.identity_registry, &pk_ids_call).await {
+                        Ok(raw) => IOnChainIdentityRegistryView::getPasskeyIdsCall::abi_decode_returns(&raw).unwrap_or_default(),
+                        Err(_) => Vec::new(),
+                    }
+                };
+                let did_vc_fut = async {
+                    let Some(did_vc_addr) = state.did_vc_registry else {
+                        return None;
+                    };
+                    let vm_call = IBesuDidVcRegistryView::getVerificationMethodsCall { controller: owner }.abi_encode();
+                    let svc_call = IBesuDidVcRegistryView::getServiceEndpointsCall { controller: owner }.abi_encode();
+                    let ver_call = IBesuDidVcRegistryView::getDidDocumentVersionCall { controller: owner }.abi_encode();
+                    Some(tokio::join!(
+                        state.rpc.eth_call(did_vc_addr, &vm_call),
+                        state.rpc.eth_call(did_vc_addr, &svc_call),
+                        state.rpc.eth_call(did_vc_addr, &ver_call),
+                    ))
+                };
+                let (pk_ids, did_vc_res) = tokio::join!(pk_ids_fut, did_vc_fut);
 
-        let pk_futs = pk_ids.into_iter().map(|pid| {
-            let rpc = state.rpc.clone();
-            let reg = state.identity_registry;
-            async move {
-                let c = IOnChainIdentityRegistryView::getPasskeyCall {
-                    identityId: identity_id,
-                    credentialIdHash: pid,
-                }
-                .abi_encode();
-                let raw = rpc.eth_call(reg, &c).await.ok()?;
-                IOnChainIdentityRegistryView::getPasskeyCall::abi_decode_returns(&raw).ok()
-            }
-        });
-        let passkeys = join_all(pk_futs).await;
-
-        let ctrl_key_id = format!("{canonical_did}#controller-key");
-        let mut vms = vec![json!({
-            "id": ctrl_key_id,
-            "type": "EcdsaSecp256k1RecoveryMethod2020",
-            "controller": canonical_did,
-            "blockchainAccountId": format!("eip155:{chain_id}:{checksum_addr}")
-        })];
-        let mut auth_refs = vec![ctrl_key_id.clone()];
-        let mut assertion_refs = vec![ctrl_key_id.clone()];
-        let mut key_agreement_refs: Vec<String> = Vec::new();
-        let mut cap_invocation_refs = vec![ctrl_key_id.clone()];
-        let mut cap_delegation_refs: Vec<String> = Vec::new();
-
-        for pk in passkeys.into_iter().flatten() {
-            if !pk.active {
-                continue;
-            }
-            let cred_hex = hex::encode(pk.credentialIdHash.as_slice());
-            let vm_id = format!("{canonical_did}#passkey-{}", &cred_hex[..8]);
-            let x_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(pk.qx.as_slice());
-            let y_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(pk.qy.as_slice());
-            vms.push(json!({
-                "id": vm_id,
-                "type": "JsonWebKey2020",
-                "controller": canonical_did,
-                "publicKeyJwk": {
-                    "kty": "EC",
-                    "crv": "P-256",
-                    "x": x_b64,
-                    "y": y_b64
-                }
-            }));
-            auth_refs.push(vm_id.clone());
-            assertion_refs.push(vm_id);
-        }
-
-        let mut aka = vec![
-            format!("did:pkh:eip155:{chain_id}:{checksum_addr}"),
-            format!("urn:caip10:eip155:{chain_id}:{checksum_addr}"),
-            format!("urn:besu:identity:{identity_id:?}").to_lowercase(),
-        ];
-        if !id_view.handle.is_empty() {
-            aka.push(format!("urn:besu:handle:{}", id_view.handle));
-        }
-
-        let mut services = vec![
-            json!({
-                "id": format!("{canonical_did}#oauth2-server"),
-                "type": "OAuth2AuthorizationServer",
-                "serviceEndpoint": format!("{}/.well-known/oauth-authorization-server", state.base_url)
-            }),
-            json!({
-                "id": format!("{canonical_did}#oidc-userinfo"),
-                "type": "OpenIDConnectUserInfo",
-                "serviceEndpoint": format!("{}/oauth/userinfo", state.base_url)
-            }),
-        ];
-        if !id_view.encryptedMetadataUri.is_empty() {
-            services.push(json!({
-                "id": format!("{canonical_did}#encrypted-profile"),
-                "type": "EncryptedProfileVault",
-                "serviceEndpoint": id_view.encryptedMetadataUri
-            }));
-        }
-
-        // Merge on-chain W3C DID Core extensions from BesuDidVcRegistry
-        let mut version_id_num = id_view.recoveryEpoch;
-        let mut updated_sec = id_view.updatedAt;
-        if let Some(did_vc_addr) = state.did_vc_registry {
-            let vm_call = IBesuDidVcRegistryView::getVerificationMethodsCall { controller: owner }.abi_encode();
-            let svc_call = IBesuDidVcRegistryView::getServiceEndpointsCall { controller: owner }.abi_encode();
-            let ver_call = IBesuDidVcRegistryView::getDidDocumentVersionCall { controller: owner }.abi_encode();
-            let (vm_raw, svc_raw, ver_raw) = tokio::join!(
-                state.rpc.eth_call(did_vc_addr, &vm_call),
-                state.rpc.eth_call(did_vc_addr, &svc_call),
-                state.rpc.eth_call(did_vc_addr, &ver_call),
-            );
-            if let Ok(raw) = vm_raw {
-                if let Ok(methods) = IBesuDidVcRegistryView::getVerificationMethodsCall::abi_decode_returns(&raw) {
-                    for m in methods {
-                        if !m.active {
-                            continue;
+                let passkeys = if pk_ids.is_empty() {
+                    Vec::new()
+                } else {
+                    let pk_futs = pk_ids.into_iter().map(|pid| {
+                        let rpc = state.rpc.clone();
+                        let reg = state.identity_registry;
+                        async move {
+                            let c = IOnChainIdentityRegistryView::getPasskeyCall {
+                                identityId: identity_id,
+                                credentialIdHash: pid,
+                            }
+                            .abi_encode();
+                            let raw = rpc.eth_call(reg, &c).await.ok()?;
+                            IOnChainIdentityRegistryView::getPasskeyCall::abi_decode_returns(&raw).ok()
                         }
-                        let khex = hex::encode(m.keyId.as_slice());
-                        let vm_id = format!("{canonical_did}#key-{}", &khex[..8]);
-                        vms.push(json!({
-                            "id": vm_id,
-                            "type": m.methodType,
+                    });
+                    join_all(pk_futs).await
+                };
+
+                let ctrl_key_id = format!("{canonical_did}#controller-key");
+                let mut vms = vec![json!({
+                    "id": ctrl_key_id,
+                    "type": "EcdsaSecp256k1RecoveryMethod2020",
+                    "controller": canonical_did,
+                    "blockchainAccountId": format!("eip155:{chain_id}:{checksum_addr}")
+                })];
+                let mut auth_refs = vec![ctrl_key_id.clone()];
+                let mut assertion_refs = vec![ctrl_key_id.clone()];
+                let mut key_agreement_refs: Vec<String> = Vec::new();
+                let mut cap_invocation_refs = vec![ctrl_key_id.clone()];
+                let mut cap_delegation_refs: Vec<String> = Vec::new();
+
+                for pk in passkeys.into_iter().flatten() {
+                    if !pk.active {
+                        continue;
+                    }
+                    let cred_hex = hex::encode(pk.credentialIdHash.as_slice());
+                    let vm_id = format!("{canonical_did}#passkey-{}", &cred_hex[..8]);
+                    let x_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(pk.qx.as_slice());
+                    let y_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(pk.qy.as_slice());
+                    vms.push(json!({
+                        "id": vm_id,
+                        "type": "JsonWebKey2020",
+                        "controller": canonical_did,
+                        "publicKeyJwk": {
+                            "kty": "EC",
+                            "crv": "P-256",
+                            "x": x_b64,
+                            "y": y_b64
+                        }
+                    }));
+                    auth_refs.push(vm_id.clone());
+                    assertion_refs.push(vm_id);
+                }
+
+                let mut aka = vec![
+                    format!("did:pkh:eip155:{chain_id}:{checksum_addr}"),
+                    format!("urn:caip10:eip155:{chain_id}:{checksum_addr}"),
+                    format!("urn:besu:identity:{identity_id:?}").to_lowercase(),
+                ];
+                if !id_view.handle.is_empty() {
+                    aka.push(format!("urn:besu:handle:{}", id_view.handle));
+                }
+
+                let mut services = vec![
+                    json!({
+                        "id": format!("{canonical_did}#oauth2-server"),
+                        "type": "OAuth2AuthorizationServer",
+                        "serviceEndpoint": format!("{}/.well-known/oauth-authorization-server", state.base_url)
+                    }),
+                    json!({
+                        "id": format!("{canonical_did}#oidc-userinfo"),
+                        "type": "OpenIDConnectUserInfo",
+                        "serviceEndpoint": format!("{}/oauth/userinfo", state.base_url)
+                    }),
+                ];
+                if !id_view.encryptedMetadataUri.is_empty() {
+                    services.push(json!({
+                        "id": format!("{canonical_did}#encrypted-profile"),
+                        "type": "EncryptedProfileVault",
+                        "serviceEndpoint": id_view.encryptedMetadataUri
+                    }));
+                }
+
+                // Merge on-chain W3C DID Core extensions from BesuDidVcRegistry (already fetched in parallel!)
+                let mut version_id_num = id_view.recoveryEpoch;
+                let mut updated_sec = id_view.updatedAt;
+                if let Some((vm_raw, svc_raw, ver_raw)) = did_vc_res {
+                    if let Ok(raw) = vm_raw {
+                        if let Ok(methods) = IBesuDidVcRegistryView::getVerificationMethodsCall::abi_decode_returns(&raw) {
+                            for m in methods {
+                                if !m.active {
+                                    continue;
+                                }
+                                let khex = hex::encode(m.keyId.as_slice());
+                                let vm_id = format!("{canonical_did}#key-{}", &khex[..8]);
+                                vms.push(json!({
+                                    "id": vm_id,
+                                    "type": m.methodType,
+                                    "controller": canonical_did,
+                                    "publicKeyMultibase": m.publicKeyMultibase
+                                }));
+                                if (m.relationships & 1) != 0 { auth_refs.push(vm_id.clone()); }
+                                if (m.relationships & 2) != 0 { assertion_refs.push(vm_id.clone()); }
+                                if (m.relationships & 4) != 0 { key_agreement_refs.push(vm_id.clone()); }
+                                if (m.relationships & 8) != 0 { cap_invocation_refs.push(vm_id.clone()); }
+                                if (m.relationships & 16) != 0 { cap_delegation_refs.push(vm_id); }
+                            }
+                        }
+                    }
+                    if let Ok(raw) = svc_raw {
+                        if let Ok(svcs) = IBesuDidVcRegistryView::getServiceEndpointsCall::abi_decode_returns(&raw) {
+                            for s in svcs {
+                                if !s.active || s.endpointUri.is_empty() {
+                                    continue;
+                                }
+                                let shex = hex::encode(s.serviceId.as_slice());
+                                services.push(json!({
+                                    "id": format!("{canonical_did}#svc-{}", &shex[..8]),
+                                    "type": s.serviceType,
+                                    "serviceEndpoint": s.endpointUri
+                                }));
+                            }
+                        }
+                    }
+                    if let Ok(raw) = ver_raw {
+                        if let Ok(v) = IBesuDidVcRegistryView::getDidDocumentVersionCall::abi_decode_returns(&raw) {
+                            version_id_num = version_id_num.saturating_add(v.versionId);
+                            if v.updatedAt > updated_sec {
+                                updated_sec = v.updatedAt;
+                            }
+                        }
+                    }
+                }
+
+                let mut did_doc = json!({
+                    "@context": contexts,
+                    "id": canonical_did,
+                    "controller": canonical_did,
+                    "alsoKnownAs": aka,
+                    "verificationMethod": vms,
+                    "authentication": auth_refs,
+                    "assertionMethod": assertion_refs,
+                    "capabilityInvocation": cap_invocation_refs,
+                    "service": services
+                });
+                if !key_agreement_refs.is_empty() {
+                    did_doc["keyAgreement"] = json!(key_agreement_refs);
+                }
+                if !cap_delegation_refs.is_empty() {
+                    did_doc["capabilityDelegation"] = json!(cap_delegation_refs);
+                }
+
+                return Ok((
+                    StatusCode::OK,
+                    json!({
+                        "@context": "https://w3id.org/did-resolution/v1",
+                        "didDocument": did_doc,
+                        "didResolutionMetadata": { "contentType": "application/did+ld+json" },
+                        "didDocumentMetadata": {
+                            "created": unix_to_iso8601(id_view.createdAt),
+                            "updated": unix_to_iso8601(updated_sec),
+                            "deactivated": false,
+                            "versionId": version_id_num.to_string(),
+                            "canonicalId": canonical_did
+                        }
+                    }),
+                ));
+            }
+
+            let owner = fallback_addr.unwrap_or(Address::ZERO);
+            let now_ts = state.cached_block_timestamp().await.unwrap_or(0);
+            let usable_call = IOnChainIdentityRegistryView::isOwnerUsableForIssuedAtCall {
+                owner,
+                issuedAt: now_ts,
+            }
+            .abi_encode();
+            let usable = match state.rpc.eth_call(state.identity_registry, &usable_call).await {
+                Ok(raw) => IOnChainIdentityRegistryView::isOwnerUsableForIssuedAtCall::abi_decode_returns(&raw).unwrap_or(true),
+                Err(_) => true,
+            };
+
+            let checksum_addr = owner.to_checksum(None);
+            let canonical_did = format_did(chain_id, owner);
+            if !usable {
+                return Ok((
+                    StatusCode::OK,
+                    json!({
+                        "@context": "https://w3id.org/did-resolution/v1",
+                        "didDocument": { "@context": contexts, "id": canonical_did },
+                        "didResolutionMetadata": { "contentType": "application/did+ld+json" },
+                        "didDocumentMetadata": { "deactivated": true }
+                    }),
+                ));
+            }
+
+            let ctrl_key_id = format!("{canonical_did}#controller-key");
+            Ok((
+                StatusCode::OK,
+                json!({
+                    "@context": "https://w3id.org/did-resolution/v1",
+                    "didDocument": {
+                        "@context": contexts,
+                        "id": canonical_did,
+                        "controller": canonical_did,
+                        "alsoKnownAs": [format!("did:pkh:eip155:{chain_id}:{checksum_addr}")],
+                        "verificationMethod": [{
+                            "id": ctrl_key_id,
+                            "type": "EcdsaSecp256k1RecoveryMethod2020",
                             "controller": canonical_did,
-                            "publicKeyMultibase": m.publicKeyMultibase
-                        }));
-                        if (m.relationships & 1) != 0 { auth_refs.push(vm_id.clone()); }
-                        if (m.relationships & 2) != 0 { assertion_refs.push(vm_id.clone()); }
-                        if (m.relationships & 4) != 0 { key_agreement_refs.push(vm_id.clone()); }
-                        if (m.relationships & 8) != 0 { cap_invocation_refs.push(vm_id.clone()); }
-                        if (m.relationships & 16) != 0 { cap_delegation_refs.push(vm_id); }
-                    }
-                }
-            }
-            if let Ok(raw) = svc_raw {
-                if let Ok(svcs) = IBesuDidVcRegistryView::getServiceEndpointsCall::abi_decode_returns(&raw) {
-                    for s in svcs {
-                        if !s.active || s.endpointUri.is_empty() {
-                            continue;
-                        }
-                        let shex = hex::encode(s.serviceId.as_slice());
-                        services.push(json!({
-                            "id": format!("{canonical_did}#svc-{}", &shex[..8]),
-                            "type": s.serviceType,
-                            "serviceEndpoint": s.endpointUri
-                        }));
-                    }
-                }
-            }
-            if let Ok(raw) = ver_raw {
-                if let Ok(v) = IBesuDidVcRegistryView::getDidDocumentVersionCall::abi_decode_returns(&raw) {
-                    version_id_num = version_id_num.saturating_add(v.versionId);
-                    if v.updatedAt > updated_sec {
-                        updated_sec = v.updatedAt;
-                    }
-                }
-            }
-        }
+                            "blockchainAccountId": format!("eip155:{chain_id}:{checksum_addr}")
+                        }],
+                        "authentication": [ctrl_key_id],
+                        "assertionMethod": [ctrl_key_id],
+                        "capabilityInvocation": [ctrl_key_id]
+                    },
+                    "didResolutionMetadata": { "contentType": "application/did+ld+json" },
+                    "didDocumentMetadata": { "deactivated": false, "canonicalId": canonical_did }
+                }),
+            ))
+        })
+        .await;
 
-        let mut did_doc = json!({
-            "@context": contexts,
-            "id": canonical_did,
-            "controller": canonical_did,
-            "alsoKnownAs": aka,
-            "verificationMethod": vms,
-            "authentication": auth_refs,
-            "assertionMethod": assertion_refs,
-            "capabilityInvocation": cap_invocation_refs,
-            "service": services
-        });
-        if !key_agreement_refs.is_empty() {
-            did_doc["keyAgreement"] = json!(key_agreement_refs);
-        }
-        if !cap_delegation_refs.is_empty() {
-            did_doc["capabilityDelegation"] = json!(cap_delegation_refs);
-        }
-
-        let body = serde_json::to_vec(&json!({
-            "@context": "https://w3id.org/did-resolution/v1",
-            "didDocument": did_doc,
-            "didResolutionMetadata": { "contentType": "application/did+ld+json" },
-            "didDocumentMetadata": {
-                "created": unix_to_iso8601(id_view.createdAt),
-                "updated": unix_to_iso8601(updated_sec),
-                "deactivated": false,
-                "versionId": version_id_num.to_string(),
-                "canonicalId": canonical_did
-            }
-        }))
-        .unwrap_or_default();
-        return bytes_response(StatusCode::OK, AxumBytes::from(body), W3C_DID_RESOLUTION_CT);
+    match res {
+        Ok((status, body)) => bytes_response(status, body, W3C_DID_RESOLUTION_CT),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e),
     }
-
-    let owner = fallback_addr.unwrap_or(Address::ZERO);
-    let (_, now_ts) = state.rpc.block_number_and_timestamp().await.unwrap_or((0, 0));
-    let usable_call = IOnChainIdentityRegistryView::isOwnerUsableForIssuedAtCall {
-        owner,
-        issuedAt: now_ts,
-    }
-    .abi_encode();
-    let usable = match state.rpc.eth_call(state.identity_registry, &usable_call).await {
-        Ok(raw) => IOnChainIdentityRegistryView::isOwnerUsableForIssuedAtCall::abi_decode_returns(&raw).unwrap_or(true),
-        Err(_) => true,
-    };
-
-    let checksum_addr = owner.to_checksum(None);
-    let canonical_did = format_did(chain_id, owner);
-    if !usable {
-        let body = serde_json::to_vec(&json!({
-            "@context": "https://w3id.org/did-resolution/v1",
-            "didDocument": { "@context": contexts, "id": canonical_did },
-            "didResolutionMetadata": { "contentType": "application/did+ld+json" },
-            "didDocumentMetadata": { "deactivated": true }
-        }))
-        .unwrap_or_default();
-        return bytes_response(StatusCode::OK, AxumBytes::from(body), W3C_DID_RESOLUTION_CT);
-    }
-
-    let ctrl_key_id = format!("{canonical_did}#controller-key");
-    let body = serde_json::to_vec(&json!({
-        "@context": "https://w3id.org/did-resolution/v1",
-        "didDocument": {
-            "@context": contexts,
-            "id": canonical_did,
-            "controller": canonical_did,
-            "alsoKnownAs": [format!("did:pkh:eip155:{chain_id}:{checksum_addr}")],
-            "verificationMethod": [{
-                "id": ctrl_key_id,
-                "type": "EcdsaSecp256k1RecoveryMethod2020",
-                "controller": canonical_did,
-                "blockchainAccountId": format!("eip155:{chain_id}:{checksum_addr}")
-            }],
-            "authentication": [ctrl_key_id],
-            "assertionMethod": [ctrl_key_id],
-            "capabilityInvocation": [ctrl_key_id]
-        },
-        "didResolutionMetadata": { "contentType": "application/did+ld+json" },
-        "didDocumentMetadata": { "deactivated": false, "canonicalId": canonical_did }
-    }))
-    .unwrap_or_default();
-    bytes_response(StatusCode::OK, AxumBytes::from(body), W3C_DID_RESOLUTION_CT)
 }
 
 fn recover_eip712_signer(digest: B256, proof_sig: &str) -> Result<Address, &'static str> {
@@ -807,7 +863,7 @@ async fn verify_vc_internal(
         return Ok(json!({ "verified": false, "reason": "invalid_validity_timestamps" }));
     }
 
-    let (_, now_ts) = state.rpc.block_number_and_timestamp().await?;
+    let now_ts = state.cached_block_timestamp().await?;
     if now_ts < valid_from {
         return Ok(json!({ "verified": false, "reason": "credential_not_yet_valid" }));
     }
@@ -879,14 +935,21 @@ async fn verify_vc_internal(
         valid_until,
     );
 
+    // DEEP-SEC-1: Evaluate usability at min(proof.created, validFrom) to block post-dated freeze bypass
+    let proof_created = vc
+        .pointer("/proof/created")
+        .and_then(|v| v.as_str())
+        .and_then(iso8601_to_unix);
+    let effective_issuance_ts = proof_created.map(|c| c.min(valid_from)).unwrap_or(valid_from);
+
     let ic = IOnChainIdentityRegistryView::isOwnerUsableForIssuedAtCall {
         owner: issuer_addr,
-        issuedAt: valid_from,
+        issuedAt: effective_issuance_ts,
     }
     .abi_encode();
     let sc = IOnChainIdentityRegistryView::isOwnerUsableForIssuedAtCall {
         owner: subject_addr,
-        issuedAt: valid_from,
+        issuedAt: effective_issuance_ts,
     }
     .abi_encode();
     let (iraw, sraw) = tokio::join!(
@@ -945,6 +1008,12 @@ async fn verify_vc_internal(
                     }
                     if av.status == 2 {
                         return Ok(json!({ "verified": false, "anchored": true, "reason": "credential_suspended_on_chain" }));
+                    }
+                    if !av.issuerUsable {
+                        return Ok(json!({ "verified": false, "anchored": true, "reason": "issuer_revoked_or_frozen_on_chain" }));
+                    }
+                    if !av.subjectUsable {
+                        return Ok(json!({ "verified": false, "anchored": true, "reason": "subject_revoked_or_frozen_on_chain" }));
                     }
                     if !av.valid {
                         return Ok(json!({ "verified": false, "anchored": true, "reason": "credential_anchor_invalid" }));
@@ -1047,7 +1116,7 @@ async fn handle_verify_vp(State(state): State<Arc<AppState>>, body: AxumBytes) -
     let Some(valid_until) = iso8601_to_unix(valid_until_s) else {
         return json_val(StatusCode::OK, json!({ "verified": false, "reason": "invalid_vp_valid_until" }));
     };
-    let (_, now_ts) = match state.rpc.block_number_and_timestamp().await {
+    let now_ts = match state.cached_block_timestamp().await {
         Ok(v) => v,
         Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e),
     };
@@ -1168,6 +1237,7 @@ async fn handle_verify_vp(State(state): State<Arc<AppState>>, body: AxumBytes) -
 }
 
 /// W3C Bitstring Status List v1.0 Live Besu Credential (`GET /w3c/status-list/{list_id}`)
+/// DEEP-PERF-1: Block-synced Zero-Copy `AxumBytes` + Singleflight cache (caches 512-word fetch + GZIP!).
 async fn handle_status_list(
     State(state): State<Arc<AppState>>,
     AxumPath(raw_list_id): AxumPath<String>,
@@ -1180,78 +1250,101 @@ async fn handle_status_list(
         return err_json(StatusCode::BAD_REQUEST, "invalid_request", "listId must be 32-byte hex");
     };
 
-    let meta_call = IBesuDidVcRegistryView::getStatusListCall { listId: list_id }.abi_encode();
-    let list_view = match state.rpc.eth_call(did_vc_addr, &meta_call).await {
-        Ok(raw) => match IBesuDidVcRegistryView::getStatusListCall::abi_decode_returns(&raw) {
-            Ok(v) => v,
-            Err(_) => return err_json(StatusCode::NOT_FOUND, "not_found", "Status list not found"),
-        },
-        Err(_) => return err_json(StatusCode::NOT_FOUND, "not_found", "Status list not found"),
-    };
+    let cache_key = format!("status-list:{list_id:?}");
+    let res = state
+        .cached_json(&cache_key, || async {
+            let meta_call = IBesuDidVcRegistryView::getStatusListCall { listId: list_id }.abi_encode();
+            let list_view = match state.rpc.eth_call(did_vc_addr, &meta_call).await {
+                Ok(raw) => match IBesuDidVcRegistryView::getStatusListCall::abi_decode_returns(&raw) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        return Ok((
+                            StatusCode::NOT_FOUND,
+                            json!({ "error": "not_found", "error_description": "Status list not found" }),
+                        ));
+                    }
+                },
+                Err(_) => {
+                    return Ok((
+                        StatusCode::NOT_FOUND,
+                        json!({ "error": "not_found", "error_description": "Status list not found" }),
+                    ));
+                }
+            };
 
-    let total_bits = list_view.size as usize;
-    let total_words = list_view.size / 256;
-    let words_call = IBesuDidVcRegistryView::getStatusListWordsCall {
-        listId: list_id,
-        startWord: 0,
-        wordCount: total_words,
-    }
-    .abi_encode();
-    let words = match state.rpc.eth_call(did_vc_addr, &words_call).await {
-        Ok(raw) => IBesuDidVcRegistryView::getStatusListWordsCall::abi_decode_returns(&raw).unwrap_or_default(),
-        Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e),
-    };
-
-    let mut raw_bytes = vec![0u8; total_bits / 8];
-    for (w_idx, word) in words.iter().enumerate() {
-        if word.is_zero() {
-            continue;
-        }
-        for b in 0..256usize {
-            if word.bit(b) {
-                let bit_index = w_idx * 256 + b;
-                raw_bytes[bit_index >> 3] |= 0x80u8 >> (bit_index & 7);
+            let total_bits = list_view.size as usize;
+            let total_words = list_view.size / 256;
+            let words_call = IBesuDidVcRegistryView::getStatusListWordsCall {
+                listId: list_id,
+                startWord: 0,
+                wordCount: total_words,
             }
-        }
-    }
+            .abi_encode();
+            let raw_words = state.rpc.eth_call(did_vc_addr, &words_call).await?;
+            let words = IBesuDidVcRegistryView::getStatusListWordsCall::abi_decode_returns(&raw_words)
+                .unwrap_or_default();
 
-    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-    if encoder.write_all(&raw_bytes).is_err() {
-        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "gzip compression error");
-    }
-    let Ok(compressed) = encoder.finish() else {
-        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "gzip finalize error");
-    };
-    let encoded_list = format!(
-        "u{}",
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&compressed)
-    );
-    let chain_id = state.manifest.network.chain_id;
-    let id_url = format!("{}/w3c/status-list/{list_id:?}", state.base_url);
-    let purpose = if list_view.purpose == 1 { "suspension" } else { "revocation" };
-    let valid_from = if list_view.updatedAt > 0 {
-        list_view.updatedAt
-    } else {
-        list_view.createdAt
-    };
+            let mut raw_bytes = vec![0u8; total_bits / 8];
+            for (w_idx, word) in words.iter().enumerate() {
+                if word.is_zero() {
+                    continue;
+                }
+                for b in 0..256usize {
+                    if word.bit(b) {
+                        let bit_index = w_idx * 256 + b;
+                        raw_bytes[bit_index >> 3] |= 0x80u8 >> (bit_index & 7);
+                    }
+                }
+            }
 
-    let body = serde_json::to_vec(&json!({
-        "@context": ["https://www.w3.org/ns/credentials/v2"],
-        "id": id_url,
-        "type": ["VerifiableCredential", "BitstringStatusListCredential"],
-        "issuer": format_did(chain_id, list_view.issuer),
-        "validFrom": unix_to_iso8601(valid_from),
-        "credentialSubject": {
-            "id": format!("{id_url}#list"),
-            "type": "BitstringStatusList",
-            "statusPurpose": purpose,
-            "encodedList": encoded_list,
-            "statusSize": 1,
-            "bitstringLength": total_bits
+            let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+            encoder
+                .write_all(&raw_bytes)
+                .map_err(|e| format!("gzip compression error: {e}"))?;
+            let compressed = encoder
+                .finish()
+                .map_err(|e| format!("gzip finalize error: {e}"))?;
+            let encoded_list = format!(
+                "u{}",
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&compressed)
+            );
+            let chain_id = state.manifest.network.chain_id;
+            let id_url = format!("{}/w3c/status-list/{list_id:?}", state.base_url);
+            let purpose = if list_view.purpose == 1 { "suspension" } else { "revocation" };
+            let valid_from = if list_view.updatedAt > 0 {
+                list_view.updatedAt
+            } else {
+                list_view.createdAt
+            };
+
+            Ok((
+                StatusCode::OK,
+                json!({
+                    "@context": ["https://www.w3.org/ns/credentials/v2"],
+                    "id": id_url,
+                    "type": ["VerifiableCredential", "BitstringStatusListCredential"],
+                    "issuer": format_did(chain_id, list_view.issuer),
+                    "validFrom": unix_to_iso8601(valid_from),
+                    "credentialSubject": {
+                        "id": format!("{id_url}#list"),
+                        "type": "BitstringStatusList",
+                        "statusPurpose": purpose,
+                        "encodedList": encoded_list,
+                        "statusSize": 1,
+                        "bitstringLength": total_bits
+                    }
+                }),
+            ))
+        })
+        .await;
+
+    match res {
+        Ok((status, body)) if status == StatusCode::OK => {
+            bytes_response(status, body, "application/vc+ld+json; charset=utf-8")
         }
-    }))
-    .unwrap_or_default();
-    bytes_response(StatusCode::OK, AxumBytes::from(body), "application/vc+ld+json; charset=utf-8")
+        Ok((status, body)) => json_bytes_response(status, body),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e),
+    }
 }
 
 async fn handle_introspect(
@@ -1773,11 +1866,17 @@ async fn main() {
         scope_names_by_hash.insert(entry.scope_id.to_lowercase(), entry.name.clone());
     }
 
-    let initial_block = rpc.block_number().await.unwrap_or(0);
+    let (initial_block, initial_ts) = rpc.block_number_and_timestamp().await.unwrap_or((0, 0));
     let current_block = Arc::new(AtomicU64::new(initial_block));
+    let current_block_timestamp = Arc::new(AtomicU64::new(initial_ts));
     let block_cache = Arc::new(DashMap::new());
     let inflight_cache = Arc::new(DashMap::new());
     let ws_heads_total = Arc::new(AtomicU64::new(0));
+    let max_in_flight: usize = std::env::var("MAX_IN_FLIGHT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .map(|v: usize| v.clamp(16, 8192))
+        .unwrap_or(512);
 
     let state = Arc::new(AppState {
         rpc,
@@ -1793,6 +1892,7 @@ async fn main() {
         cache_enabled,
         ws_enabled,
         current_block: Arc::clone(&current_block),
+        current_block_timestamp: Arc::clone(&current_block_timestamp),
         block_cache: Arc::clone(&block_cache),
         inflight_cache: Arc::clone(&inflight_cache),
         ws_heads_total: Arc::clone(&ws_heads_total),
@@ -1813,6 +1913,7 @@ async fn main() {
             spawn_ws_new_heads_watcher(
                 ws_url,
                 Arc::clone(&current_block),
+                Arc::clone(&current_block_timestamp),
                 Arc::clone(&ws_heads_total),
                 Arc::new(move || {
                     bc.clear();
@@ -1830,7 +1931,10 @@ async fn main() {
             let mut ticker = tokio::time::interval(Duration::from_millis(effective_poll_ms));
             loop {
                 ticker.tick().await;
-                if let Ok(blk) = bg.rpc.block_number().await {
+                if let Ok((blk, ts)) = bg.rpc.block_number_and_timestamp().await {
+                    if ts > 0 {
+                        bg.current_block_timestamp.store(ts, Ordering::Relaxed);
+                    }
                     let prev = bg.current_block.swap(blk, Ordering::Relaxed);
                     if blk > prev {
                         bg.block_cache.clear();
@@ -1854,16 +1958,25 @@ async fn main() {
         .route("/oauth/verify-pop", post(handle_verify_pop))
         .route("/oauth/userinfo", get(handle_userinfo).post(handle_userinfo))
         .route("/auth/verify-session", post(handle_verify_session))
+        .layer(
+            CompressionLayer::new().compress_when(
+                SizeAbove::new(512).and(NotForContentType::IMAGES),
+            ),
+        )
+        .layer(ConcurrencyLimitLayer::new(max_in_flight))
         .layer(RequestBodyLimitLayer::new(16 * 1024))
         .layer(TimeoutLayer::with_status_code(StatusCode::REQUEST_TIMEOUT, Duration::from_secs(10)))
         .with_state(state);
 
     let addr: SocketAddr = format!("{host}:{port}").parse().expect("Invalid listen addr");
     println!(
-        "[rust-oauth-adapter] High-Performance Stateless Rust W3C DID/VC + OIDC + OAuth 2.0 Gateway listening on http://{addr} (cache={}, wsSync={})",
+        "[rust-oauth-adapter] High-Performance Stateless Rust W3C DID/VC + OIDC + OAuth 2.0 Gateway listening on http://{addr} (cache={}, wsSync={}, maxInFlight={max_in_flight})",
         if cache_enabled { "block-synced-singleflight" } else { "off" },
         ws_enabled
     );
     let listener = tokio::net::TcpListener::bind(addr).await.expect("Failed to bind port");
-    axum::serve(listener, app).await.expect("Server error");
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+        .expect("Server error");
 }

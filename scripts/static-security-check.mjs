@@ -283,10 +283,32 @@ check(
   /function _validateServiceUri/.test(besuDidVcSrc)
 );
 check(
-  "Zero-copy Singleflight cache, incremental 64-way Rust GC & SDK JSON-RPC batching enabled (PERF-OPT-1/2/3)",
+  "BesuDidVcRegistry blocks post-dated validFrom freeze bypass (DEEP-SEC-1) & zero-gas anonymous DoS + VC GC (DEEP-SEC-2)",
+  /cred\.anchoredAt < cred\.validFrom \? cred\.anchoredAt : cred\.validFrom/.test(besuDidVcSrc) &&
+  /function _requireRegisteredUsableIdentity/.test(besuDidVcSrc) &&
+  /requireAccreditedIssuerForAnchoring/.test(besuDidVcSrc) &&
+  /function revokeAllVerificationMethods/.test(besuDidVcSrc) &&
+  /function pruneExpiredCredentials/.test(besuDidVcSrc)
+);
+const rustLibSrc = fs.readFileSync(path.join(rootDir, "rust-services/src/lib.rs"), "utf8");
+check(
+  "Zero-copy Singleflight cache (incl. DID & StatusList), 0-RPC block timestamp, gzip, ConcurrencyLimit, graceful shutdown & VC GC (PERF-OPT/DEEP-PERF)",
   /SingleflightCell/.test(rustAdapterSrc) &&
+  /cached_block_timestamp/.test(rustAdapterSrc) &&
+  /CompressionLayer::new\(\)/.test(rustAdapterSrc) &&
+  /ConcurrencyLimitLayer::new/.test(rustAdapterSrc) &&
+  /with_graceful_shutdown\(shutdown_signal\(\)\)/.test(rustAdapterSrc) &&
+  /RPC_BATCH_STALL_US/.test(rustLibSrc) &&
   /GcCursorState/.test(rustGcSrc) &&
+  /pruneExpiredCredentialsCall/.test(rustGcSrc) &&
   /batchMaxCount:\s*32/.test(oauthClientSdkSrc)
+);
+check(
+  "Rust monitor disables HTTP 3xx redirect SSRF, blocks RFC1918/CGNAT/ULA IPs & supports graceful shutdown (DEEP-SEC-4/5)",
+  /Policy::none\(\)/.test(rustMonitorSrc) &&
+  /is_forbidden_ipv4/.test(rustMonitorSrc) &&
+  /is_forbidden_ipv6/.test(rustMonitorSrc) &&
+  /with_graceful_shutdown\(shutdown_signal\(\)\)/.test(rustMonitorSrc)
 );
 
 // Infrastructure invariants
@@ -329,9 +351,19 @@ const helmValuesSrc = fs.readFileSync(path.join(rootDir, "charts/blockchain-oaut
 const helmSaSrc = fs.readFileSync(path.join(rootDir, "charts/blockchain-oauth/templates/serviceaccount.yaml"), "utf8");
 const helmNetPolSrc = fs.readFileSync(path.join(rootDir, "charts/blockchain-oauth/templates/networkpolicies.yaml"), "utf8");
 const helmMonSrc = fs.readFileSync(path.join(rootDir, "charts/blockchain-oauth/templates/monitoring.yaml"), "utf8");
+const helmIngressSrc = fs.readFileSync(path.join(rootDir, "charts/blockchain-oauth/templates/ingress.yaml"), "utf8");
 const argoNsSrc = fs.readFileSync(path.join(rootDir, "gitops/argocd/namespace-pss.yaml"), "utf8");
 const argoProjSrc = fs.readFileSync(path.join(rootDir, "gitops/argocd/project.yaml"), "utf8");
 const argoMonSrc = fs.readFileSync(path.join(rootDir, "gitops/argocd/monitoring-stack-app.yaml"), "utf8");
+
+check(
+  "Helm Ingress avoids CVE-2025-1974 configuration-snippet/server-snippet; native HSTS/CSP headers enforced in adapters (DEEP-SEC-3)",
+  !/nginx\.ingress\.kubernetes\.io\/(configuration|server)-snippet/.test(helmIngressSrc) &&
+  /nginx\.ingress\.kubernetes\.io\/hsts:\s*"true"/.test(helmValuesSrc) &&
+  /STRICT_TRANSPORT_SECURITY/.test(rustAdapterSrc) &&
+  /CONTENT_SECURITY_POLICY/.test(rustAdapterSrc) &&
+  /Strict-Transport-Security/.test(adapterSrc)
+);
 
 check(
   "Helm Chart enforces PSS restricted (runAsNonRoot, readOnlyRootFilesystem, drop ALL, RuntimeDefault) & Besu minAvailable=3 PDB (OPS-SEC-4)",
@@ -367,14 +399,16 @@ check(
   "docker-compose.yml: All 4 validators expose WS RPC for 4-node WS HA (INFRA-SEC-1)",
   (composeSrc.match(/--rpc-ws-enabled/g) || []).length === 4
 );
-check("nginx.conf: TLS 1.3 + HTTPS :8443 configured", /listen 8443 ssl;/.test(nginxSrc) && /TLSv1\.3/.test(nginxSrc));
+check("nginx.conf: TLS 1.3 + AEAD TLS 1.2 ciphers + PFS (ssl_session_tickets off) + HTTPS :8443 configured (DEEP-SEC-5)", /listen 8443 ssl;/.test(nginxSrc) && /TLSv1\.3/.test(nginxSrc) && /ssl_ciphers\s+/.test(nginxSrc) && /ssl_session_tickets\s+off;/.test(nginxSrc));
 check("nginx.conf: Strict CSP without unsafe-inline", /script-src 'self'/.test(nginxSrc) && !/unsafe-inline/.test(nginxSrc));
 check("nginx.conf: Per-IP rate limiting configured", /limit_req_zone/.test(nginxSrc));
 check(
-  "nginx.conf: Slowloris & socket timeout hardening + gzip static compression configured (AUDIT-SEC-5 / PERF)",
+  "nginx.conf: Slowloris & socket timeout hardening + gzip + keepalive_requests + open_file_cache configured (AUDIT-SEC-5 / DEEP-PERF-4)",
   /client_header_timeout\s+10s;/.test(nginxSrc) &&
   /reset_timedout_connection\s+on;/.test(nginxSrc) &&
-  /gzip\s+on;/.test(nginxSrc)
+  /gzip\s+on;/.test(nginxSrc) &&
+  /keepalive_requests\s+10000;/.test(nginxSrc) &&
+  /open_file_cache\s+max=200/.test(nginxSrc)
 );
 check(
   "nginx.conf: Blocks sandboxed iframe `Origin: null` CORS bypass (INFRA-SEC-2)",

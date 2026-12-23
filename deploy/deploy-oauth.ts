@@ -19,6 +19,9 @@ const OPEN_REGISTRATION = process.env.OPEN_REGISTRATION === "true"; // Productio
 const OPEN_IDENTITY_REGISTRATION = process.env.OPEN_IDENTITY_REGISTRATION
   ? process.env.OPEN_IDENTITY_REGISTRATION === "true"
   : DEPLOY_MODE === "dev"; // Production default: false (blocks zero-gas handle squatting)!
+const REQUIRE_ACCREDITED_ISSUER = process.env.REQUIRE_ACCREDITED_ISSUER
+  ? process.env.REQUIRE_ACCREDITED_ISSUER === "true"
+  : DEPLOY_MODE === "prod"; // DEEP-SEC-2: Production default true (blocks zero-gas VC/StatusList bloat)!
 const TIMELOCK_MIN_DELAY = BigInt(
   process.env.TIMELOCK_MIN_DELAY ?? (DEPLOY_MODE === "prod" ? "86400" : "60")
 );
@@ -266,7 +269,12 @@ async function main() {
     txOpts
   );
   const didVcRegistry = await ethers.getContractAt("BesuDidVcRegistry", didVcProxy.proxyAddress);
-  console.log(`  [Core 8/8] BesuDidVcRegistry:       ${didVcProxy.proxyAddress} (impl ${didVcProxy.implementationAddress})`);
+  if (REQUIRE_ACCREDITED_ISSUER) {
+    await (await didVcRegistry.setAnchoringPolicy(true, txOpts)).wait();
+  }
+  console.log(
+    `  [Core 8/8] BesuDidVcRegistry:       ${didVcProxy.proxyAddress} (impl ${didVcProxy.implementationAddress}, requireAccreditedIssuer=${REQUIRE_ACCREDITED_ISSUER})`
+  );
 
   // 4. Seed canonical OAuth 2.0 scopes
   console.log(`[deploy-oauth] Seeding ${DEFAULT_SCOPES.length} canonical OAuth 2.0 scopes...`);
@@ -447,6 +455,7 @@ async function main() {
       deployerAdminRenounced: true,
       openRegistration: OPEN_REGISTRATION,
       openIdentityRegistration: OPEN_IDENTITY_REGISTRATION,
+      requireAccreditedIssuerForAnchoring: REQUIRE_ACCREDITED_ISSUER,
       p2pNodePermissioning: true,
       rpcAdminApiDisabled: true,
       zeroPiiOnChain: true,

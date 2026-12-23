@@ -3,7 +3,8 @@ use alloy_rlp::{Encodable, Header};
 use alloy_sol_types::SolCall;
 use blockchain_oauth_rust_services::{
     keccak256_str, load_manifest, parse_address, parse_b256, parse_hex_u64, resolve_rpc_urls,
-    IOAuthAuthorizationServerView, IOAuthTokenManagerView, IOnChainSessionManagerView, RpcClient,
+    IBesuDidVcRegistryView, IOAuthAuthorizationServerView, IOAuthTokenManagerView,
+    IOnChainSessionManagerView, RpcClient,
 };
 use futures_util::future::join_all;
 use k256::ecdsa::{RecoveryId, SigningKey};
@@ -26,6 +27,7 @@ struct GcCursorState {
     pending_commits: HashMap<B256, u64>,
     pending_tokens: HashSet<B256>,
     pending_sessions: HashSet<B256>,
+    pending_credentials: HashSet<B256>,
 }
 
 fn topic0(sig: &str) -> String {
@@ -170,9 +172,11 @@ async fn run_gc_sweep(
     auth_server_str: &str,
     token_manager_str: &str,
     session_manager_str: &str,
+    did_vc_registry_str: Option<&str>,
     auth_server: Address,
     token_manager: Address,
     session_manager: Address,
+    did_vc_registry: Option<Address>,
 ) -> Result<usize, String> {
     let (to_block, now_ts) = rpc.block_number_and_timestamp().await?;
     let from_block = state.last_scanned_block.map(|b| b + 1).unwrap_or(0);
@@ -216,6 +220,19 @@ async fn run_gc_sweep(
         for log in sess_logs {
             if let Some(id) = log.topics.get(1).and_then(|t| parse_b256(t).ok()) {
                 state.pending_sessions.insert(id);
+            }
+        }
+        if let Some(did_vc_str) = did_vc_registry_str {
+            let t_cred = topic0(
+                "CredentialAnchored(bytes32,address,address,bytes32,uint64,uint64,bytes32,uint32)",
+            );
+            let cred_logs = rpc
+                .get_logs_filtered_chunked(did_vc_str, &t_cred, from_block, to_block, LOG_CHUNK_SIZE)
+                .await?;
+            for log in cred_logs {
+                if let Some(id) = log.topics.get(1).and_then(|t| parse_b256(t).ok()) {
+                    state.pending_credentials.insert(id);
+                }
             }
         }
         state.last_scanned_block = Some(to_block);
@@ -369,12 +386,48 @@ async fn run_gc_sweep(
         }
     }
 
+    // 6. DEEP-PERF-4: Evaluate pending W3C VC anchors concurrently (permanently preserves STATUS_REVOKED tombstones!)
+    let mut prunable_credentials = Vec::new();
+    if let Some(did_vc_addr) = did_vc_registry {
+        let cred_candidates: Vec<B256> = state.pending_credentials.iter().copied().collect();
+        for group in cred_candidates.chunks(EVAL_CONCURRENCY) {
+            let futs = group.iter().copied().map(|id| {
+                let rpc = rpc.clone();
+                async move {
+                    let c_call = IBesuDidVcRegistryView::getCredentialAnchorCall { credentialHash: id }.abi_encode();
+                    let Ok(raw) = rpc.eth_call(did_vc_addr, &c_call).await else {
+                        return EvalDisposition::AlreadyGone(id);
+                    };
+                    let Ok(cred) = IBesuDidVcRegistryView::getCredentialAnchorCall::abi_decode_returns(&raw) else {
+                        return EvalDisposition::AlreadyGone(id);
+                    };
+                    // Status 3 == STATUS_REVOKED: immutable permanent tombstone, stop tracking
+                    if cred.status == 0 || cred.status == 3 {
+                        return EvalDisposition::AlreadyGone(id);
+                    }
+                    if now_ts >= cred.validUntil {
+                        return EvalDisposition::Prunable(id);
+                    }
+                    EvalDisposition::KeepPending
+                }
+            });
+            for disp in join_all(futs).await {
+                match disp {
+                    EvalDisposition::Prunable(id) => prunable_credentials.push(id),
+                    EvalDisposition::AlreadyGone(id) => { state.pending_credentials.remove(&id); }
+                    EvalDisposition::KeepPending => {}
+                }
+            }
+        }
+    }
+
     let mut total_pruned = 0usize;
     let has_work = !prunable_commits.is_empty()
         || !prunable_auth_codes.is_empty()
         || !prunable_device_codes.is_empty()
         || !prunable_tokens.is_empty()
-        || !prunable_sessions.is_empty();
+        || !prunable_sessions.is_empty()
+        || !prunable_credentials.is_empty();
 
     if has_work {
         let mut nonce = rpc.get_transaction_count(pruner_addr).await?;
@@ -452,15 +505,33 @@ async fn run_gc_sweep(
         for id in &prunable_sessions {
             state.pending_sessions.remove(id);
         }
+
+        if let Some(did_vc_addr) = did_vc_registry {
+            total_pruned += submit_prune_batches(
+                rpc,
+                signing_key,
+                chain_id,
+                &mut nonce,
+                did_vc_addr,
+                "expired W3C VC anchor(s)",
+                &prunable_credentials,
+                |batch| IBesuDidVcRegistryView::pruneExpiredCredentialsCall { credentialHashes: batch }.abi_encode(),
+            )
+            .await?;
+            for id in &prunable_credentials {
+                state.pending_credentials.remove(id);
+            }
+        }
     }
 
     println!(
-        "[rust-storage-gc] Sweep complete @ blocks {from_block}..={to_block}: candidates={{commit:{}, auth:{}, device:{}, token:{}, session:{}}}, pruned={total_pruned}",
+        "[rust-storage-gc] Sweep complete @ blocks {from_block}..={to_block}: candidates={{commit:{}, auth:{}, device:{}, token:{}, session:{}, vc:{}}}, pruned={total_pruned}",
         prunable_commits.len(),
         prunable_auth_codes.len(),
         prunable_device_codes.len(),
         prunable_tokens.len(),
         prunable_sessions.len(),
+        prunable_credentials.len(),
     );
     Ok(total_pruned)
 }
@@ -481,6 +552,11 @@ async fn main() {
     let auth_server = parse_address(&manifest.contracts.OAuthAuthorizationServer).expect("authServer addr");
     let token_manager = parse_address(&manifest.contracts.OAuthTokenManager).expect("tokenManager addr");
     let session_manager = parse_address(&manifest.contracts.OnChainSessionManager).expect("sessionManager addr");
+    let did_vc_registry = manifest
+        .contracts
+        .BesuDidVcRegistry
+        .as_deref()
+        .and_then(|s| parse_address(s).ok());
 
     let signing_key = SigningKey::random(&mut OsRng);
     let pruner_addr = address_from_signing_key(&signing_key);
@@ -498,9 +574,11 @@ async fn main() {
         &manifest.contracts.OAuthAuthorizationServer,
         &manifest.contracts.OAuthTokenManager,
         &manifest.contracts.OnChainSessionManager,
+        manifest.contracts.BesuDidVcRegistry.as_deref(),
         auth_server,
         token_manager,
         session_manager,
+        did_vc_registry,
     )
     .await
     {
@@ -528,9 +606,11 @@ async fn main() {
             &manifest.contracts.OAuthAuthorizationServer,
             &manifest.contracts.OAuthTokenManager,
             &manifest.contracts.OnChainSessionManager,
+            manifest.contracts.BesuDidVcRegistry.as_deref(),
             auth_server,
             token_manager,
             session_manager,
+            did_vc_registry,
         )
         .await
         {

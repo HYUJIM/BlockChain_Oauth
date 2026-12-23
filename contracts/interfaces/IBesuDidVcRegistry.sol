@@ -128,6 +128,11 @@ interface IBesuDidVcRegistry {
     );
     event CredentialSuspended(bytes32 indexed credentialHash, address indexed issuer);
     event CredentialReinstated(bytes32 indexed credentialHash, address indexed issuer);
+    event AnchoringPolicyUpdated(bool requireAccreditedIssuer, address indexed updatedBy);
+    event CredentialAnchorPruned(bytes32 indexed credentialHash, address indexed prunedBy);
+
+    function setAnchoringPolicy(bool requireAccreditedIssuer) external;
+    function requireAccreditedIssuerForAnchoring() external view returns (bool);
 
     function addVerificationMethod(
         bytes32 keyId,
@@ -137,6 +142,7 @@ interface IBesuDidVcRegistry {
     ) external;
 
     function revokeVerificationMethod(address controller, bytes32 keyId) external;
+    function revokeAllVerificationMethods(address controller) external;
 
     function setServiceEndpoint(
         bytes32 serviceId,
@@ -178,6 +184,7 @@ interface IBesuDidVcRegistry {
     function revokeCredential(bytes32 credentialHash, bytes32 reasonCode) external;
     function suspendCredential(bytes32 credentialHash) external;
     function reinstateCredential(bytes32 credentialHash) external;
+    function pruneExpiredCredentials(bytes32[] calldata credentialHashes) external returns (uint256 pruned);
 
     function getVerificationMethods(address controller) external view returns (VerificationMethodView[] memory);
     function getServiceEndpoints(address controller) external view returns (ServiceEndpointView[] memory);

@@ -57,6 +57,7 @@ contract BesuDidVcRegistry is
     uint32 public constant MIN_STATUS_LIST_BITS = 256;
     uint32 public constant MAX_STATUS_LIST_BITS = 131_072; // 16 KB raw bitstring (W3C recommended privacy herd size)
     uint256 public constant MAX_BATCH_BITS = 100;
+    uint256 public constant MAX_PRUNE_BATCH = 100;
 
     struct DidControllerMeta {
         uint64 versionId;
@@ -79,7 +80,10 @@ contract BesuDidVcRegistry is
 
     mapping(bytes32 => CredentialAnchorView) private _credentials;
 
-    uint256[40] private __gap;
+    // DEEP-SEC-2: When true (production default), only DID_ADMIN accredited Trusted Issuers may create status lists or anchor VCs
+    bool public override requireAccreditedIssuerForAnchoring;
+
+    uint256[39] private __gap;
 
     /// @custom:oz-upgrades-unsafe-allow constructor
     constructor() {
@@ -113,6 +117,11 @@ contract BesuDidVcRegistry is
         _unpause();
     }
 
+    function setAnchoringPolicy(bool requireAccreditedIssuer) external override onlyRole(DID_ADMIN_ROLE) {
+        requireAccreditedIssuerForAnchoring = requireAccreditedIssuer;
+        emit AnchoringPolicyUpdated(requireAccreditedIssuer, msg.sender);
+    }
+
     // ── W3C DID Core v1.0 On-Chain Verification Methods & Service Endpoints ───
 
     function addVerificationMethod(
@@ -122,7 +131,7 @@ contract BesuDidVcRegistry is
         uint8 relationships
     ) external override whenNotPaused {
         uint64 nowTs = uint64(block.timestamp);
-        _requireUsableIdentity(msg.sender, nowTs);
+        _requireRegisteredUsableIdentity(msg.sender, nowTs);
         if (keyId == bytes32(0)) revert OAuthErrors.InvalidRequest("empty_key_id");
         if (relationships == 0 || relationships > MAX_RELATIONSHIP_MASK) {
             revert OAuthErrors.InvalidRequest("invalid_relationships_mask");
@@ -169,13 +178,37 @@ contract BesuDidVcRegistry is
         emit VerificationMethodRevoked(controller, keyId, msg.sender);
     }
 
+    function revokeAllVerificationMethods(address controller) external override {
+        if (msg.sender != controller && !hasRole(GUARDIAN_ROLE, msg.sender)) {
+            revert OAuthErrors.UnauthorizedCaller(msg.sender);
+        }
+        bytes32[] storage ids = _controllerKeyIds[controller];
+        uint256 len = ids.length;
+        uint64 nowTs = uint64(block.timestamp);
+        uint256 revokedCount = 0;
+        for (uint256 i = 0; i < len; ) {
+            bytes32 keyId = ids[i];
+            VerificationMethodView storage vm = _verificationMethods[controller][keyId];
+            if (vm.active) {
+                vm.active = false;
+                vm.revokedAt = nowTs;
+                emit VerificationMethodRevoked(controller, keyId, msg.sender);
+                unchecked { ++revokedCount; }
+            }
+            unchecked { ++i; }
+        }
+        if (revokedCount > 0) {
+            _bumpDidVersion(controller, nowTs);
+        }
+    }
+
     function setServiceEndpoint(
         bytes32 serviceId,
         string calldata serviceType,
         string calldata endpointUri
     ) external override whenNotPaused {
         uint64 nowTs = uint64(block.timestamp);
-        _requireUsableIdentity(msg.sender, nowTs);
+        _requireRegisteredUsableIdentity(msg.sender, nowTs);
         if (serviceId == bytes32(0)) revert OAuthErrors.InvalidRequest("empty_service_id");
         _validateAsciiNonEmpty(serviceType, MAX_TYPE_LEN);
         _validateServiceUri(endpointUri);
@@ -203,7 +236,7 @@ contract BesuDidVcRegistry is
 
     function removeServiceEndpoint(bytes32 serviceId) external override whenNotPaused {
         uint64 nowTs = uint64(block.timestamp);
-        _requireUsableIdentity(msg.sender, nowTs);
+        _requireRegisteredUsableIdentity(msg.sender, nowTs);
         ServiceEndpointView storage svc = _serviceEndpoints[msg.sender][serviceId];
         if (svc.updatedAt == 0 || !svc.active) revert OAuthErrors.NotFound(serviceId);
 
@@ -260,7 +293,10 @@ contract BesuDidVcRegistry is
         uint32 size
     ) external override whenNotPaused {
         uint64 nowTs = uint64(block.timestamp);
-        _requireUsableIdentity(msg.sender, nowTs);
+        _requireRegisteredUsableIdentity(msg.sender, nowTs);
+        if (requireAccreditedIssuerForAnchoring && !_trustedIssuers[msg.sender].accredited) {
+            revert OAuthErrors.UnauthorizedCaller(msg.sender);
+        }
         if (listId == bytes32(0)) revert OAuthErrors.InvalidRequest("empty_list_id");
         if (purpose != PURPOSE_REVOCATION && purpose != PURPOSE_SUSPENSION) {
             revert OAuthErrors.InvalidRequest("invalid_status_purpose");
@@ -353,7 +389,11 @@ contract BesuDidVcRegistry is
         }
 
         uint64 nowTs = uint64(block.timestamp);
-        _requireUsableIdentity(msg.sender, nowTs);
+        if (validUntil <= nowTs) revert OAuthErrors.InvalidRequest("credential_already_expired");
+        _requireRegisteredUsableIdentity(msg.sender, nowTs);
+        if (requireAccreditedIssuerForAnchoring && !_trustedIssuers[msg.sender].accredited) {
+            revert OAuthErrors.UnauthorizedCaller(msg.sender);
+        }
         _requireUsableIdentity(subject, nowTs);
 
         bool hasList = statusListId != bytes32(0);
@@ -444,7 +484,7 @@ contract BesuDidVcRegistry is
         if (cred.status != STATUS_SUSPENDED) revert OAuthErrors.InvalidRequest("credential_not_suspended");
 
         uint64 nowTs = uint64(block.timestamp);
-        _requireUsableIdentity(msg.sender, nowTs);
+        _requireRegisteredUsableIdentity(msg.sender, nowTs);
         cred.status = STATUS_ACTIVE;
         cred.statusUpdatedAt = nowTs;
 
@@ -455,6 +495,30 @@ contract BesuDidVcRegistry is
         }
 
         emit CredentialReinstated(credentialHash, cred.issuer);
+    }
+
+    /**
+     * @notice Permissionless Storage GC for naturally expired non-revoked VC anchors.
+     * @dev Permanently preserves STATUS_REVOKED tombstones so revoked hashes can NEVER be re-anchored.
+     */
+    function pruneExpiredCredentials(
+        bytes32[] calldata credentialHashes
+    ) external override returns (uint256 pruned) {
+        uint256 len = credentialHashes.length;
+        if (len == 0) revert OAuthErrors.InvalidRequest("empty_batch");
+        if (len > MAX_PRUNE_BATCH) revert OAuthErrors.LimitExceeded("prune_batch", MAX_PRUNE_BATCH);
+
+        uint64 nowTs = uint64(block.timestamp);
+        for (uint256 i = 0; i < len; ) {
+            bytes32 h = credentialHashes[i];
+            CredentialAnchorView storage cred = _credentials[h];
+            if (cred.status != STATUS_NONE && cred.status != STATUS_REVOKED && nowTs >= cred.validUntil) {
+                delete _credentials[h];
+                emit CredentialAnchorPruned(h, msg.sender);
+                unchecked { ++pruned; }
+            }
+            unchecked { ++i; }
+        }
     }
 
     // ── View Functions ────────────────────────────────────────────────────────
@@ -555,8 +619,11 @@ contract BesuDidVcRegistry is
         out.validFrom = cred.validFrom;
         out.validUntil = cred.validUntil;
         out.issuerAccredited = _trustedIssuers[cred.issuer].accredited;
-        out.issuerUsable = identityRegistry.isOwnerUsableForIssuedAt(cred.issuer, cred.validFrom);
-        out.subjectUsable = identityRegistry.isOwnerUsableForIssuedAt(cred.subject, cred.validFrom);
+        // DEEP-SEC-1: Use min(anchoredAt, validFrom) so post-dated VCs anchored prior to an account
+        // freeze/unfreeze security reset CANNOT bypass lastSecurityResetAt once validFrom arrives!
+        uint64 effectiveTs = cred.anchoredAt < cred.validFrom ? cred.anchoredAt : cred.validFrom;
+        out.issuerUsable = identityRegistry.isOwnerUsableForIssuedAt(cred.issuer, effectiveTs);
+        out.subjectUsable = identityRegistry.isOwnerUsableForIssuedAt(cred.subject, effectiveTs);
         out.statusBitSet = cred.hasStatusList ? _getBitInternal(cred.statusListId, cred.statusListIndex) : false;
 
         uint64 nowTs = uint64(block.timestamp);
@@ -571,6 +638,13 @@ contract BesuDidVcRegistry is
     }
 
     // ── Internal Helpers ──────────────────────────────────────────────────────
+
+    function _requireRegisteredUsableIdentity(address owner, uint64 atTs) internal view {
+        if (identityRegistry.getIdentityIdByOwner(owner) == bytes32(0)) {
+            revert OAuthErrors.UnauthorizedCaller(owner);
+        }
+        _requireUsableIdentity(owner, atTs);
+    }
 
     function _requireUsableIdentity(address owner, uint64 atTs) internal view {
         if (!identityRegistry.isOwnerUsableForIssuedAt(owner, atTs)) {
