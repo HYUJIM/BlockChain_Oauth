@@ -103,9 +103,17 @@ async function benchmarkEngine(label, cmd, args, env, port) {
   try {
     await waitForHealth(baseUrl);
 
-    // 1. Functional + W3C DID Core v1.0 + AUTH-SEC-6 + AUDIT-SEC-5 security parity check
+    // 1. Functional + W3C DID Core v1.0 + AUTH-SEC-6 + AUDIT-SEC-5 + DEEP-SEC-3 security parity check
     const disc = await fetch(`${baseUrl}/.well-known/openid-configuration`);
     assert.equal(disc.status, 200, `${label} discovery failed`);
+    assert.ok(
+      (disc.headers.get("strict-transport-security") ?? "").includes("max-age=31536000"),
+      `${label} missing native HSTS header (DEEP-SEC-3)`
+    );
+    assert.ok(
+      (disc.headers.get("content-security-policy") ?? "").includes("frame-ancestors 'none'"),
+      `${label} missing native CSP header (DEEP-SEC-3)`
+    );
     const didRes = await fetch(`${baseUrl}/did/did:besu:13370:handle:alice`);
     assert.equal(didRes.status, 200, `${label} W3C DID Resolution failed`);
     assert.ok(
@@ -167,10 +175,20 @@ async function benchmarkEngine(label, cmd, args, env, port) {
       CONCURRENCY
     );
 
+    // Let Nginx per-IP burst bucket recover before multi-call uncached DID resolution load
+    await sleep(1200);
+    const didResolution = await runLoad(
+      baseUrl,
+      { path: "/did/did:besu:13370:handle:alice", init: { method: "GET" }, expectedStatus: 200 },
+      TOTAL_REQUESTS,
+      CONCURRENCY
+    );
+
     const rssMb = getProcessRssMb(child.pid);
     assert.equal(introspect.okCount, introspect.total, `${label} /oauth/introspect had non-200 errors (${introspect.okCount}/${introspect.total})`);
     assert.equal(discovery.okCount, discovery.total, `${label} /.well-known/openid-configuration had non-200 errors (${discovery.okCount}/${discovery.total})`);
-    return { label, rssMb, introspect, discovery };
+    assert.equal(didResolution.okCount, didResolution.total, `${label} /did/... had non-200 errors (${didResolution.okCount}/${didResolution.total})`);
+    return { label, rssMb, introspect, discovery, didResolution };
   } catch (err) {
     throw new Error(`${label} failed: ${err.message}\n${stderr}`);
   } finally {
@@ -203,6 +221,7 @@ async function main() {
     {},
     18080
   );
+  await sleep(1500);
   const rustUncached = await benchmarkEngine(
     "Rust (axum+alloy, CACHE_MODE=off)",
     rustBin,
@@ -210,6 +229,7 @@ async function main() {
     { CACHE_MODE: "off" },
     18081
   );
+  await sleep(1500);
   const rustCached = await benchmarkEngine(
     "Rust (axum+alloy, CACHE_MODE=block)",
     rustBin,
@@ -226,13 +246,18 @@ async function main() {
     console.log(
       `  GET  /.well-known/openid-configuration : ${r.discovery.rps} req/s | mean=${r.discovery.meanMs}ms p50=${r.discovery.p50Ms}ms p95=${r.discovery.p95Ms}ms p99=${r.discovery.p99Ms}ms (${r.discovery.okCount}/${r.discovery.total} OK)`
     );
+    console.log(
+      `  GET  /did/did:besu:13370:handle:alice  : ${r.didResolution.rps} req/s | mean=${r.didResolution.meanMs}ms p50=${r.didResolution.p50Ms}ms p95=${r.didResolution.p95Ms}ms p99=${r.didResolution.p99Ms}ms (${r.didResolution.okCount}/${r.didResolution.total} OK)`
+    );
   }
 
   const speedupUncached = +(rustUncached.introspect.rps / nodeRes.introspect.rps).toFixed(2);
   const speedupCached = +(rustCached.introspect.rps / nodeRes.introspect.rps).toFixed(2);
-  console.log(`\nSpeedup vs Node.js (/oauth/introspect):`);
-  console.log(`  - Rust (direct Besu RPC, no cache)   : ${speedupUncached}x RPS`);
-  console.log(`  - Rust (zero-stale block-synced)     : ${speedupCached}x RPS\n`);
+  const speedupDid = +(rustCached.didResolution.rps / nodeRes.didResolution.rps).toFixed(2);
+  console.log(`\nSpeedup vs Node.js:`);
+  console.log(`  - /oauth/introspect (Rust direct RPC): ${speedupUncached}x RPS`);
+  console.log(`  - /oauth/introspect (Rust block sync): ${speedupCached}x RPS`);
+  console.log(`  - /did/{did} W3C DID (Rust block sync): ${speedupDid}x RPS\n`);
   process.exit(0);
 }
 

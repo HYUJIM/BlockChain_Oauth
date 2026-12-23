@@ -7,15 +7,15 @@ use axum::{
     Router,
 };
 use blockchain_oauth_rust_services::{
-    keccak256_str, load_manifest, parse_address, parse_hex_u64, resolve_rpc_urls,
+    keccak256_str, load_manifest, parse_address, parse_hex_u64, resolve_rpc_urls, shutdown_signal,
     IOAuthAuthorizationServerView, RpcClient,
 };
-use reqwest::Client;
+use reqwest::{redirect::Policy, Client, Url};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -152,22 +152,89 @@ fn append_ndjson(log_path: &PathBuf, line: &str) {
     }
 }
 
-/// AUDIT-SEC-5: Prevent SSRF to cloud metadata (169.254.169.254, metadata.google.internal) or non-HTTPS hosts.
-fn validate_webhook_url(url: &str) -> Result<(), String> {
-    let lower = url.to_ascii_lowercase();
-    if lower.contains("169.254.") || lower.contains("metadata.google.internal") || lower.contains("[::1]") {
-        return Err(format!("ALERT_WEBHOOK_URL targets forbidden metadata/link-local host: '{url}'"));
+fn is_forbidden_ipv4(ip: Ipv4Addr, allow_private: bool) -> bool {
+    let oct = ip.octets();
+    let is_cgnat = oct[0] == 100 && (oct[1] & 0xc0) == 64; // 100.64.0.0/10
+    if ip.is_link_local() || ip.is_unspecified() || ip.is_broadcast() || ip.is_multicast() || ip.is_documentation() {
+        return true;
     }
-    if lower.starts_with("https://")
-        || lower.starts_with("http://127.0.0.1")
-        || lower.starts_with("http://localhost")
+    if !allow_private && (ip.is_private() || is_cgnat) {
+        return true;
+    }
+    false
+}
+
+fn is_forbidden_ipv6(ip: Ipv6Addr, allow_private: bool) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_forbidden_ipv4(v4, allow_private) || v4.is_loopback();
+    }
+    let seg0 = ip.segments()[0];
+    let is_ula = (seg0 & 0xfe00) == 0xfc00; // fc00::/7
+    let is_link_local = (seg0 & 0xffc0) == 0xfe80; // fe80::/10
+    if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() || is_link_local {
+        return true;
+    }
+    if !allow_private && is_ula {
+        return true;
+    }
+    false
+}
+
+/// AUDIT-SEC-5 + DEEP-SEC-4: Strict SSRF URL validation (blocks cloud metadata, RFC1918/CGNAT/ULA,
+/// IPv4-mapped IPv6 literals, non-HTTPS remote URLs; paired with `Policy::none()` redirect disable).
+fn validate_webhook_url_with_opts(url: &str, allow_private: bool) -> Result<(), String> {
+    let parsed = Url::parse(url).map_err(|e| format!("Invalid ALERT_WEBHOOK_URL '{url}': {e}"))?;
+    let scheme = parsed.scheme();
+    let host_raw = parsed
+        .host_str()
+        .ok_or_else(|| format!("ALERT_WEBHOOK_URL missing host: '{url}'"))?;
+    let host_lower = host_raw.to_ascii_lowercase();
+
+    if host_lower == "metadata.google.internal"
+        || host_lower == "metadata.goog"
+        || host_lower.ends_with(".internal")
+        || host_lower.contains("169.254.")
     {
-        Ok(())
-    } else {
-        Err(format!(
-            "ALERT_WEBHOOK_URL must use https:// (or loopback http://127.0.0.1 / http://localhost), got '{url}'"
-        ))
+        return Err(format!("ALERT_WEBHOOK_URL targets forbidden metadata host: '{url}'"));
     }
+
+    let is_loopback_host = host_lower == "localhost" || host_lower == "127.0.0.1";
+    match scheme {
+        "https" => {}
+        "http" if is_loopback_host => {}
+        _ => {
+            return Err(format!(
+                "ALERT_WEBHOOK_URL must use https:// (or loopback http://127.0.0.1 / http://localhost), got '{url}'"
+            ));
+        }
+    }
+
+    let unbracketed = host_raw.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+        match ip {
+            IpAddr::V4(v4) => {
+                if v4.is_loopback() {
+                    return Ok(());
+                }
+                if is_forbidden_ipv4(v4, allow_private) {
+                    return Err(format!("ALERT_WEBHOOK_URL targets forbidden/private IPv4 '{v4}'"));
+                }
+            }
+            IpAddr::V6(v6) => {
+                if is_forbidden_ipv6(v6, allow_private) {
+                    return Err(format!("ALERT_WEBHOOK_URL targets forbidden/private IPv6 '{v6}'"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_webhook_url(url: &str) -> Result<(), String> {
+    let allow_private = std::env::var("ALLOW_PRIVATE_WEBHOOK")
+        .map(|v| v == "true")
+        .unwrap_or(false);
+    validate_webhook_url_with_opts(url, allow_private)
 }
 
 fn dispatch_webhook(
@@ -228,7 +295,9 @@ async fn main() {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    // DEEP-SEC-4: Disable HTTP 3xx redirect following to block redirect-based SSRF to IMDS/internal hosts!
     let webhook_http = Client::builder()
+        .redirect(Policy::none())
         .timeout(Duration::from_secs(5))
         .build()
         .expect("Failed to init webhook HTTP client");
@@ -267,6 +336,7 @@ async fn main() {
     sig_map.insert(topic0("CredentialAnchored(bytes32,address,address,bytes32,uint64,uint64,bytes32,uint32)"), ("CredentialAnchored", "INFO"));
     sig_map.insert(topic0("CredentialRevoked(bytes32,address,address,bytes32)"), ("CredentialRevoked", "HIGH"));
     sig_map.insert(topic0("TrustedIssuerUpdated(address,bool,string,address)"), ("TrustedIssuerUpdated", "CRITICAL"));
+    sig_map.insert(topic0("AnchoringPolicyUpdated(bool,address)"), ("AnchoringPolicyUpdated", "CRITICAL"));
     sig_map.insert(topic0("VerificationMethodRevoked(address,bytes32,address)"), ("VerificationMethodRevoked", "HIGH"));
 
     let log_path = std::env::var("AUDIT_LOG_PATH")
@@ -444,5 +514,35 @@ async fn main() {
         }
     );
     let listener = tokio::net::TcpListener::bind(addr).await.expect("Failed to bind monitor port");
-    axum::serve(listener, app).await.expect("Monitor server error");
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+        .expect("Monitor server error");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_webhook_url_with_opts;
+
+    #[test]
+    fn webhook_ssrf_guard_blocks_imds_and_rfc1918() {
+        assert!(validate_webhook_url_with_opts("https://hooks.slack.com/services/T/B/X", false).is_ok());
+        assert!(validate_webhook_url_with_opts("http://127.0.0.1:9999/hook", false).is_ok());
+        assert!(validate_webhook_url_with_opts("http://localhost:8080/hook", false).is_ok());
+        assert!(validate_webhook_url_with_opts("http://evil.example/hook", false).is_err());
+        assert!(validate_webhook_url_with_opts("https://169.254.169.254/latest/meta-data", false).is_err());
+        assert!(validate_webhook_url_with_opts("https://metadata.google.internal/computeMetadata/v1", false).is_err());
+        assert!(validate_webhook_url_with_opts("https://10.0.0.5/hook", false).is_err());
+        assert!(validate_webhook_url_with_opts("https://172.16.1.2/hook", false).is_err());
+        assert!(validate_webhook_url_with_opts("https://192.168.1.10/hook", false).is_err());
+        assert!(validate_webhook_url_with_opts("https://100.64.0.1/hook", false).is_err());
+        assert!(validate_webhook_url_with_opts("https://0.0.0.0/hook", false).is_err());
+        assert!(validate_webhook_url_with_opts("https://[::1]/hook", false).is_err());
+        assert!(validate_webhook_url_with_opts("https://[::ffff:169.254.169.254]/hook", false).is_err());
+        assert!(validate_webhook_url_with_opts("https://[fc00::1]/hook", false).is_err());
+        assert!(validate_webhook_url_with_opts("https://[fe80::1]/hook", false).is_err());
+        // Private RFC1918 allowed ONLY when explicitly opted in, while IMDS stays permanently blocked!
+        assert!(validate_webhook_url_with_opts("https://10.0.0.5/hook", true).is_ok());
+        assert!(validate_webhook_url_with_opts("https://169.254.169.254/latest", true).is_err());
+    }
 }

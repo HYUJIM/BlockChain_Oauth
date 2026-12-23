@@ -172,6 +172,21 @@ sol! {
         bool active;
     }
 
+    struct CredentialAnchorView {
+        bytes32 credentialHash;
+        address issuer;
+        address subject;
+        bytes32 schemaHash;
+        uint64 validFrom;
+        uint64 validUntil;
+        uint64 anchoredAt;
+        uint64 statusUpdatedAt;
+        bytes32 statusListId;
+        uint32 statusListIndex;
+        bool hasStatusList;
+        uint8 status;
+    }
+
     struct CredentialVerificationView {
         bool anchored;
         bool valid;
@@ -198,7 +213,9 @@ sol! {
             uint32 startWord,
             uint32 wordCount
         ) external view returns (uint256[] memory);
+        function getCredentialAnchor(bytes32 credentialHash) external view returns (CredentialAnchorView memory);
         function verifyCredentialAnchor(bytes32 credentialHash) external view returns (CredentialVerificationView memory);
+        function pruneExpiredCredentials(bytes32[] calldata credentialHashes) external returns (uint256 pruned);
     }
 
     interface IOnChainIdentityRegistryView {
@@ -457,14 +474,19 @@ impl RpcClient {
         let bg_urls = Arc::clone(&rpc_urls);
         let bg_cursor = Arc::clone(&rr_cursor);
 
-        // High-throughput JSON-RPC micro-batcher with multi-validator round-robin & automatic failover:
-        // coalesces concurrent `eth_call`s into JSON-RPC batch arrays (<= 64 calls, 2ms flush window).
+        // DEEP-PERF-3: High-throughput JSON-RPC micro-batcher with multi-validator round-robin & failover:
+        // coalesces concurrent `eth_call`s into JSON-RPC batch arrays (<= 64 calls, default 1500µs stall window).
+        let batch_stall_us: u64 = std::env::var("RPC_BATCH_STALL_US")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .map(|v: u64| v.clamp(50, 5000))
+            .unwrap_or(1500);
         tokio::spawn(async move {
             const MAX_BATCH: usize = 64;
             while let Some(first) = batch_rx.recv().await {
                 let mut batch = Vec::with_capacity(MAX_BATCH);
                 batch.push(first);
-                let deadline = tokio::time::Instant::now() + Duration::from_millis(2);
+                let deadline = tokio::time::Instant::now() + Duration::from_micros(batch_stall_us);
                 while batch.len() < MAX_BATCH {
                     match batch_rx.try_recv() {
                         Ok(item) => batch.push(item),
@@ -689,11 +711,12 @@ impl RpcClient {
     }
 }
 
-/// OPT-PERF-3: Push-based WebSocket `eth_subscribe("newHeads")` watcher.
-/// Invokes `on_new_block` instantaneously (~1-2ms after QBFT block finality) with automatic reconnect.
+/// OPT-PERF-3 + DEEP-PERF-2: Push-based WebSocket `eth_subscribe("newHeads")` watcher.
+/// Tracks BOTH finalized QBFT block number AND block timestamp (~1-2ms latency) for 0-RPC VC/VP checks.
 pub fn spawn_ws_new_heads_watcher(
     ws_url: String,
     current_block: Arc<AtomicU64>,
+    current_block_ts: Arc<AtomicU64>,
     ws_heads_total: Arc<AtomicU64>,
     on_new_block: Arc<dyn Fn() + Send + Sync>,
 ) {
@@ -720,6 +743,16 @@ pub fn spawn_ws_new_heads_watcher(
                             Ok(Message::Text(text)) => {
                                 if let Ok(v) = serde_json::from_str::<Value>(&text) {
                                     if v.get("method").and_then(|m| m.as_str()) == Some("eth_subscription") {
+                                        if let Some(ts_hex) = v
+                                            .pointer("/params/result/timestamp")
+                                            .and_then(|t| t.as_str())
+                                        {
+                                            if let Ok(ts) = parse_hex_u64(ts_hex) {
+                                                if ts > 0 {
+                                                    current_block_ts.store(ts, Ordering::Relaxed);
+                                                }
+                                            }
+                                        }
                                         if let Some(num_hex) = v
                                             .pointer("/params/result/number")
                                             .and_then(|n| n.as_str())
@@ -751,6 +784,26 @@ pub fn spawn_ws_new_heads_watcher(
             backoff_secs = std::cmp::min(backoff_secs * 2, 10);
         }
     });
+}
+
+/// DEEP-SEC-5: Graceful Kubernetes RollingUpdate / SIGTERM + SIGINT signal listener.
+pub async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            sig.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
 }
 
 pub fn parse_hex_u64(s: &str) -> Result<u64, String> {

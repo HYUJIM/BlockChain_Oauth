@@ -9,15 +9,13 @@ metadata:
     {{- include "blockchain-oauth.labels" . | nindent 4 }}
   annotations:
     argocd.argoproj.io/sync-wave: "2"
+    # DEEP-SEC-3 (CVE-2025-1974 / IngressNightmare mitigation):
+    # ZERO `configuration-snippet` / `server-snippet` annotations!
+    # Security headers (HSTS, CSP, X-Frame-Options, nosniff, Referrer-Policy, Permissions-Policy)
+    # are enforced natively by rust-oauth-adapter + native ingress-nginx HSTS annotations.
     {{- with .Values.ingress.annotations }}
     {{- toYaml . | nindent 4 }}
     {{- end }}
-    nginx.ingress.kubernetes.io/configuration-snippet: |
-      more_set_headers "Strict-Transport-Security: max-age=31536000; includeSubDomains; preload";
-      more_set_headers "X-Content-Type-Options: nosniff";
-      more_set_headers "X-Frame-Options: DENY";
-      more_set_headers "Referrer-Policy: no-referrer";
-      more_set_headers "Content-Security-Policy: default-src 'self'; script-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'";
 spec:
   ingressClassName: {{ .Values.ingress.className }}
   tls:

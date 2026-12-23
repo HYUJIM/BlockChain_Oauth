@@ -319,9 +319,6 @@ export async function resolveDidDocument(
     };
   }
 
-  const blk = await client.provider.getBlock("latest");
-  const nowSec = BigInt(blk?.timestamp ?? Math.floor(Date.now() / 1000));
-
   let identityId = ethers.ZeroHash;
   let ownerChecksum = "";
 
@@ -390,10 +387,23 @@ export async function resolveDidDocument(
       };
     }
 
-    const passkeyIds: string[] = Array.from(await client.identityRegistry.getPasskeyIds(identityId));
-    const passkeys = await Promise.all(
-      passkeyIds.map((pid) => client.identityRegistry.getPasskey(identityId, pid))
-    );
+    // DEEP-PERF-1: Skip getPasskeyIds when activePasskeyCount == 0 & parallelize with BesuDidVcRegistry calls!
+    const needPasskeys = BigInt(idView.activePasskeyCount ?? 0n) > 0n;
+    const [passkeyIds, didVcTuple] = await Promise.all([
+      needPasskeys
+        ? client.identityRegistry.getPasskeyIds(identityId).then((ids: unknown) => Array.from(ids as Iterable<string>))
+        : Promise.resolve([] as string[]),
+      client.didVcRegistry
+        ? Promise.all([
+            client.didVcRegistry.getVerificationMethods(ownerChecksum),
+            client.didVcRegistry.getServiceEndpoints(ownerChecksum),
+            client.didVcRegistry.getDidDocumentVersion(ownerChecksum),
+          ]).catch(() => null)
+        : Promise.resolve(null),
+    ]);
+    const passkeys = passkeyIds.length
+      ? await Promise.all(passkeyIds.map((pid) => client.identityRegistry.getPasskey(identityId, pid)))
+      : [];
 
     const controllerKeyId = `${canonicalDid}#controller-key`;
     const verificationMethod: DidVerificationMethod[] = [
@@ -461,46 +471,38 @@ export async function resolveDidDocument(
       });
     }
 
-    // Merge on-chain W3C DID Core extensions from BesuDidVcRegistry (custom keys + services + versionId)
+    // Merge on-chain W3C DID Core extensions from BesuDidVcRegistry (already fetched in parallel above!)
     let versionIdNum = BigInt(idView.recoveryEpoch);
     let updatedSec = BigInt(idView.updatedAt);
-    if (client.didVcRegistry) {
-      try {
-        const [customMethods, customServices, didVer] = await Promise.all([
-          client.didVcRegistry.getVerificationMethods(ownerChecksum),
-          client.didVcRegistry.getServiceEndpoints(ownerChecksum),
-          client.didVcRegistry.getDidDocumentVersion(ownerChecksum),
-        ]);
-        for (const m of customMethods) {
-          if (!m.active) continue;
-          const vmId = `${canonicalDid}#key-${String(m.keyId).slice(2, 10).toLowerCase()}`;
-          verificationMethod.push({
-            id: vmId,
-            type: String(m.methodType),
-            controller: canonicalDid,
-            publicKeyMultibase: String(m.publicKeyMultibase),
-          });
-          const rel = Number(m.relationships);
-          if ((rel & 1) !== 0) authRefs.push(vmId);
-          if ((rel & 2) !== 0) assertionRefs.push(vmId);
-          if ((rel & 4) !== 0) keyAgreementRefs.push(vmId);
-          if ((rel & 8) !== 0) capInvocationRefs.push(vmId);
-          if ((rel & 16) !== 0) capDelegationRefs.push(vmId);
-        }
-        for (const s of customServices) {
-          if (!s.active || !s.endpointUri) continue;
-          service.push({
-            id: `${canonicalDid}#svc-${String(s.serviceId).slice(2, 10).toLowerCase()}`,
-            type: String(s.serviceType),
-            serviceEndpoint: String(s.endpointUri),
-          });
-        }
-        versionIdNum += BigInt(didVer[0] ?? 0n);
-        const regUpdated = BigInt(didVer[1] ?? 0n);
-        if (regUpdated > updatedSec) updatedSec = regUpdated;
-      } catch {
-        // Optional extension registry unavailable on legacy manifests
+    if (didVcTuple) {
+      const [customMethods, customServices, didVer] = didVcTuple;
+      for (const m of customMethods) {
+        if (!m.active) continue;
+        const vmId = `${canonicalDid}#key-${String(m.keyId).slice(2, 10).toLowerCase()}`;
+        verificationMethod.push({
+          id: vmId,
+          type: String(m.methodType),
+          controller: canonicalDid,
+          publicKeyMultibase: String(m.publicKeyMultibase),
+        });
+        const rel = Number(m.relationships);
+        if ((rel & 1) !== 0) authRefs.push(vmId);
+        if ((rel & 2) !== 0) assertionRefs.push(vmId);
+        if ((rel & 4) !== 0) keyAgreementRefs.push(vmId);
+        if ((rel & 8) !== 0) capInvocationRefs.push(vmId);
+        if ((rel & 16) !== 0) capDelegationRefs.push(vmId);
       }
+      for (const s of customServices) {
+        if (!s.active || !s.endpointUri) continue;
+        service.push({
+          id: `${canonicalDid}#svc-${String(s.serviceId).slice(2, 10).toLowerCase()}`,
+          type: String(s.serviceType),
+          serviceEndpoint: String(s.endpointUri),
+        });
+      }
+      versionIdNum += BigInt(didVer[0] ?? 0n);
+      const regUpdated = BigInt(didVer[1] ?? 0n);
+      if (regUpdated > updatedSec) updatedSec = regUpdated;
     }
 
     const doc: W3cDidDocument = {
@@ -531,7 +533,9 @@ export async function resolveDidDocument(
     };
   }
 
-  // Unregistered address DID: check if previously deactivated/rotated via isOwnerUsableForIssuedAt
+  // Unregistered address DID: lazily fetch block timestamp only when needed
+  const blk = await client.provider.getBlock("latest");
+  const nowSec = BigInt(blk?.timestamp ?? Math.floor(Date.now() / 1000));
   const usable: boolean = await client.identityRegistry.isOwnerUsableForIssuedAt(ownerChecksum, nowSec);
   const canonicalDid = formatDid(chainId, ownerChecksum);
   if (!usable) {
@@ -820,9 +824,14 @@ export async function verifyOnChainVerifiableCredential(
     credentialSubject: vc.credentialSubject,
   });
 
+  // DEEP-SEC-1: Guard unanchored post-dated VCs by evaluating usability at min(proof.created, validFrom)
+  const proofCreatedSec = vc.proof.created ? isoToUnix(vc.proof.created) : null;
+  const effectiveIssuanceSec =
+    proofCreatedSec !== null && proofCreatedSec < validFromSec ? proofCreatedSec : validFromSec;
+
   const [issuerUsable, subjectUsable] = await Promise.all([
-    client.identityRegistry.isOwnerUsableForIssuedAt(issuerParsed.parsed.address, BigInt(validFromSec)),
-    client.identityRegistry.isOwnerUsableForIssuedAt(subjectParsed.parsed.address, BigInt(validFromSec)),
+    client.identityRegistry.isOwnerUsableForIssuedAt(issuerParsed.parsed.address, BigInt(effectiveIssuanceSec)),
+    client.identityRegistry.isOwnerUsableForIssuedAt(subjectParsed.parsed.address, BigInt(effectiveIssuanceSec)),
   ]);
   if (!issuerUsable) {
     return { verified: false, reason: "issuer_revoked_or_frozen_on_chain" };
@@ -859,6 +868,12 @@ export async function verifyOnChainVerifiableCredential(
       }
       if (Number(anchorRes.status) === 2) {
         return { verified: false, anchored, issuerAccredited, credentialHash, reason: "credential_suspended_on_chain" };
+      }
+      if (!anchorRes.issuerUsable) {
+        return { verified: false, anchored, issuerAccredited, credentialHash, reason: "issuer_revoked_or_frozen_on_chain" };
+      }
+      if (!anchorRes.subjectUsable) {
+        return { verified: false, anchored, issuerAccredited, credentialHash, reason: "subject_revoked_or_frozen_on_chain" };
       }
       if (!anchorRes.valid) {
         return { verified: false, anchored, issuerAccredited, credentialHash, reason: "credential_anchor_invalid" };
