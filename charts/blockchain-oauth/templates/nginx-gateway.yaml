@@ -1,0 +1,207 @@
+{{- if .Values.nginxGateway.enabled }}
+{{- $full := include "blockchain-oauth.fullname" . -}}
+{{- $ns := .Release.Namespace -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $full }}-nginx-config
+  namespace: {{ $ns }}
+  labels:
+    {{- include "blockchain-oauth.labels" . | nindent 4 }}
+    app.kubernetes.io/component: nginx-gateway
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+data:
+  nginx.conf: |
+    worker_processes auto;
+    pid /tmp/nginx.pid;
+    events {
+      worker_connections 1024;
+    }
+    http {
+      include /etc/nginx/mime.types;
+      default_type application/octet-stream;
+      client_body_temp_path /tmp/client_temp;
+      proxy_temp_path /tmp/proxy_temp;
+      fastcgi_temp_path /tmp/fastcgi_temp;
+      uwsgi_temp_path /tmp/uwsgi_temp;
+      scgi_temp_path /tmp/scgi_temp;
+
+      sendfile on;
+      tcp_nopush on;
+      tcp_nodelay on;
+      client_header_timeout 10s;
+      client_body_timeout 10s;
+      send_timeout 10s;
+      keepalive_timeout 30s;
+      reset_timedout_connection on;
+      gzip on;
+      gzip_min_length 1024;
+      gzip_types application/json text/css application/javascript;
+
+      limit_req_zone  $binary_remote_addr zone=rpc_rate:10m rate=40r/s;
+      limit_conn_zone $binary_remote_addr zone=rpc_conn:10m;
+
+      upstream besu_http_pool {
+        {{- range $i := until (int .Values.besu.replicas) }}
+        server {{ $full }}-besu-{{ $i }}.{{ $full }}-besu-headless.{{ $ns }}.svc.cluster.local:8545 max_fails=2 fail_timeout=5s{{ if gt $i 0 }} backup{{ end }};
+        {{- end }}
+        keepalive 32;
+      }
+
+      upstream besu_ws_pool {
+        {{- range $i := until (int .Values.besu.replicas) }}
+        server {{ $full }}-besu-{{ $i }}.{{ $full }}-besu-headless.{{ $ns }}.svc.cluster.local:8546 max_fails=2 fail_timeout=5s{{ if gt $i 0 }} backup{{ end }};
+        {{- end }}
+      }
+
+      map $http_origin $origin_check {
+        default "has_origin_disallowed";
+        "" "no_origin";
+        "https://{{ .Values.ingress.host }}" "allowed";
+      }
+
+      server {
+        listen 8545;
+        server_tokens off;
+        client_max_body_size 64k;
+        location = /healthz {
+          return 200 '{"status":"ok","gateway":"besu-k8s-ha"}';
+          add_header Content-Type application/json;
+        }
+        location / {
+          if ($origin_check = "has_origin_disallowed") { return 403; }
+          limit_req zone=rpc_rate burst=80 nodelay;
+          limit_conn rpc_conn 32;
+          proxy_pass http://besu_http_pool;
+          proxy_http_version 1.1;
+          proxy_set_header Connection "";
+          proxy_set_header Host {{ $full }}-besu-headless;
+          proxy_next_upstream error timeout http_502 http_503 http_504;
+          proxy_next_upstream_tries 4;
+        }
+      }
+
+      server {
+        listen 8546;
+        server_tokens off;
+        location / {
+          if ($origin_check = "has_origin_disallowed") { return 403; }
+          limit_conn rpc_conn 32;
+          proxy_pass http://besu_ws_pool;
+          proxy_http_version 1.1;
+          proxy_set_header Upgrade $http_upgrade;
+          proxy_set_header Connection "Upgrade";
+          proxy_set_header Origin "";
+          proxy_set_header Host {{ $full }}-besu-headless;
+          proxy_read_timeout 3600s;
+        }
+      }
+    }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $full }}-nginx-gateway
+  namespace: {{ $ns }}
+  labels:
+    {{- include "blockchain-oauth.labels" . | nindent 4 }}
+    app.kubernetes.io/component: nginx-gateway
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+spec:
+  type: {{ .Values.nginxGateway.service.type }}
+  selector:
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: nginx-gateway
+  ports:
+    - name: rpc-http
+      port: {{ .Values.nginxGateway.service.httpRpcPort }}
+      targetPort: 8545
+    - name: rpc-ws
+      port: {{ .Values.nginxGateway.service.wsRpcPort }}
+      targetPort: 8546
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $full }}-nginx-gateway
+  namespace: {{ $ns }}
+  labels:
+    {{- include "blockchain-oauth.labels" . | nindent 4 }}
+    app.kubernetes.io/component: nginx-gateway
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+spec:
+  replicas: {{ .Values.nginxGateway.replicas }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: nginx-gateway
+  template:
+    metadata:
+      labels:
+        {{- include "blockchain-oauth.labels" . | nindent 8 }}
+        app.kubernetes.io/component: nginx-gateway
+    spec:
+      serviceAccountName: {{ $full }}-nginx-gateway
+      automountServiceAccountToken: false
+      securityContext:
+        {{- toYaml .Values.nginxGateway.securityContext | nindent 8 }}
+      containers:
+        - name: nginx
+          image: "{{ .Values.nginxGateway.image.repository }}:{{ .Values.nginxGateway.image.tag }}"
+          imagePullPolicy: {{ .Values.nginxGateway.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.global.containerSecurityContext | nindent 12 }}
+          ports:
+            - name: rpc-http
+              containerPort: 8545
+            - name: rpc-ws
+              containerPort: 8546
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8545
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8545
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          resources:
+            {{- toYaml .Values.nginxGateway.resources | nindent 12 }}
+          volumeMounts:
+            - name: nginx-conf
+              mountPath: /etc/nginx/nginx.conf
+              subPath: nginx.conf
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: nginx-conf
+          configMap:
+            name: {{ $full }}-nginx-config
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+{{- if .Values.nginxGateway.podDisruptionBudget.enabled }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $full }}-nginx-gateway-pdb
+  namespace: {{ $ns }}
+  labels:
+    {{- include "blockchain-oauth.labels" . | nindent 4 }}
+    app.kubernetes.io/component: nginx-gateway
+spec:
+  minAvailable: {{ .Values.nginxGateway.podDisruptionBudget.minAvailable }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: nginx-gateway
+{{- end }}
+{{- end }}

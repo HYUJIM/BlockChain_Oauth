@@ -24,8 +24,11 @@ import { computeDomainHash, formatDid } from "../sdk/src/authClient";
 import {
   resolveDidDocument,
   verifyOnChainVerifiableCredential,
+  verifyVerifiablePresentation,
+  buildBitstringStatusListCredential,
   W3C_DID_RESOLUTION_CONTENT_TYPE,
   OnChainVerifiableCredential,
+  OnChainVerifiablePresentation,
 } from "../sdk/src/w3c";
 
 const HOST = process.env.ADAPTER_HOST ?? "127.0.0.1";
@@ -135,16 +138,21 @@ export function createStatelessOAuthAdapter(sdk?: OnChainOAuthClient) {
           scope_registry_contract: meta.scopeRegistry,
           identity_registry_contract: client.manifest.contracts.OnChainIdentityRegistry,
           session_manager_contract: client.manifest.contracts.OnChainSessionManager,
+          did_vc_registry_contract: client.manifest.contracts.BesuDidVcRegistry ?? null,
           userinfo_endpoint: `http://${HOST}:${PORT}/oauth/userinfo`,
           introspection_endpoint: `http://${HOST}:${PORT}/oauth/introspect`,
           pop_verification_endpoint: `http://${HOST}:${PORT}/oauth/verify-pop`,
           session_verification_endpoint: `http://${HOST}:${PORT}/auth/verify-session`,
           did_resolution_endpoint: `http://${HOST}:${PORT}/did/`,
           verifiable_credential_verification_endpoint: `http://${HOST}:${PORT}/w3c/credentials/verify`,
+          verifiable_presentation_verification_endpoint: `http://${HOST}:${PORT}/w3c/presentations/verify`,
+          bitstring_status_list_endpoint: `http://${HOST}:${PORT}/w3c/status-list/`,
           w3c_standards_supported: [
             "DID-Core-1.0",
             "DID-Resolution-1.0",
             "VCDM-2.0",
+            "VP-2.0",
+            "BitstringStatusList-1.0",
             "WebAuthn-Level-3",
             "CAIP-10",
           ],
@@ -209,8 +217,47 @@ export function createStatelessOAuthAdapter(sdk?: OnChainOAuthClient) {
           return sendJson(res, 400, { error: "invalid_request", error_description: "Expected JSON object body" });
         }
         const vcCandidate = (parsed.verifiableCredential ?? parsed) as Partial<OnChainVerifiableCredential>;
-        const result = await verifyOnChainVerifiableCredential(client, vcCandidate);
+        const result = await verifyOnChainVerifiableCredential(client, vcCandidate, {
+          requireAnchored: parsed.requireAnchored === true,
+          requireTrustedIssuer: parsed.requireTrustedIssuer === true,
+        });
         return sendJson(res, 200, result);
+      }
+
+      // W3C Verifiable Presentation v2.0 Verification (`POST /w3c/presentations/verify`)
+      if (req.method === "POST" && url.pathname === "/w3c/presentations/verify") {
+        const raw = await readBody(req);
+        const parsed = parseJsonObject(raw);
+        if (!parsed) {
+          return sendJson(res, 400, { error: "invalid_request", error_description: "Expected JSON object body" });
+        }
+        const vpCandidate = (parsed.verifiablePresentation ?? parsed) as Partial<OnChainVerifiablePresentation>;
+        const result = await verifyVerifiablePresentation(client, vpCandidate, {
+          expectedChallenge: typeof parsed.expectedChallenge === "string" ? parsed.expectedChallenge : undefined,
+          expectedDomain: typeof parsed.expectedDomain === "string" ? parsed.expectedDomain : undefined,
+          requireHolderBinding: parsed.requireHolderBinding !== false,
+          requireAnchored: parsed.requireAnchored === true,
+          requireTrustedIssuer: parsed.requireTrustedIssuer === true,
+        });
+        return sendJson(res, 200, result);
+      }
+
+      // W3C Bitstring Status List v1.0 Live Besu Credential Endpoint (`GET /w3c/status-list/<listId>`)
+      if (req.method === "GET" && url.pathname.startsWith("/w3c/status-list/")) {
+        const listId = decodeURIComponent(url.pathname.slice("/w3c/status-list/".length)).trim();
+        if (!/^0x[0-9a-fA-F]{64}$/.test(listId)) {
+          return sendJson(res, 400, { error: "invalid_request", error_description: "listId must be 32-byte hex" });
+        }
+        try {
+          const baseUrl = `http://${HOST}:${PORT}`;
+          const cred = await buildBitstringStatusListCredential(client, listId, baseUrl);
+          return sendJson(res, 200, cred, "application/vc+ld+json; charset=utf-8");
+        } catch (err) {
+          return sendJson(res, 404, {
+            error: "not_found",
+            error_description: err instanceof Error ? err.message : "Status list not found",
+          });
+        }
       }
 
       if ((req.method === "GET" || req.method === "POST") && url.pathname === "/oauth/userinfo") {

@@ -1,0 +1,48 @@
+# ArgoCD AppProject enforcing least-privilege GitOps boundaries (Zero cluster-admin drift)
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: blockchain-oauth
+  namespace: argocd
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  description: "Production 100% On-Chain OAuth 2.0, OIDC, W3C DID/VC & Hyperledger Besu QBFT Platform"
+  sourceRepos:
+    - https://github.com/HYUJIM/BlockChain_Oauth.git
+    - https://prometheus-community.github.io/helm-charts
+  destinations:
+    - namespace: blockchain-oauth-dev
+      server: https://kubernetes.default.svc
+    - namespace: blockchain-oauth-staging
+      server: https://kubernetes.default.svc
+    - namespace: blockchain-oauth-prod
+      server: https://kubernetes.default.svc
+    - namespace: monitoring
+      server: https://kubernetes.default.svc
+  # Deny arbitrary cluster-scoped resource creation; allow only explicit Namespace management
+  clusterResourceWhitelist:
+    - group: ""
+      kind: Namespace
+  # Prevent GitOps commits from injecting plaintext Kubernetes Secrets or privilege-escalating RoleBindings
+  namespaceResourceBlacklist:
+    - group: ""
+      kind: Secret
+    - group: rbac.authorization.k8s.io
+      kind: RoleBinding
+  orphanedResources:
+    warn: true
+  roles:
+    - name: read-only
+      description: "Read-only observer access for auditors and developers"
+      policies:
+        - p, proj:blockchain-oauth:read-only, applications, get, blockchain-oauth/*, allow
+      groups:
+        - blockchain-oauth-auditors
+    - name: ops-syncer
+      description: "SRE operator sync privileges (no project modification)"
+      policies:
+        - p, proj:blockchain-oauth:ops-syncer, applications, get, blockchain-oauth/*, allow
+        - p, proj:blockchain-oauth:ops-syncer, applications, sync, blockchain-oauth/*, allow
+      groups:
+        - blockchain-oauth-sre

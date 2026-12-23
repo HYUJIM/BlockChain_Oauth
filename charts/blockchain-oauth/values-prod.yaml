@@ -1,0 +1,53 @@
+# Production Consortium Overlay for ArgoCD GitOps (`blockchain-oauth-prod`)
+global:
+  environment: prod
+
+externalSecrets:
+  enabled: true
+  secretStoreRef:
+    name: vault-prod-cluster-store
+    kind: ClusterSecretStore
+
+besu:
+  replicas: 4
+  jvmOpts: "-Xmx2048m -XX:+UseG1GC -XX:MaxGCPauseMillis=50"
+  storage:
+    storageClassName: gp3-encrypted
+    size: 100Gi
+  resources:
+    requests:
+      cpu: "1"
+      memory: 2Gi
+    limits:
+      cpu: "4"
+      memory: 4Gi
+  podDisruptionBudget:
+    enabled: true
+    minAvailable: 3
+
+nginxGateway:
+  replicas: 3
+  podDisruptionBudget:
+    enabled: true
+    minAvailable: 2
+
+rustAdapter:
+  replicas: 3
+  allowUnsignedInternalLookup: false
+  autoscaling:
+    enabled: true
+    minReplicas: 3
+    maxReplicas: 12
+    targetCPUUtilizationPercentage: 65
+  podDisruptionBudget:
+    enabled: true
+    minAvailable: 2
+
+rustMonitor:
+  webhookExistingSecret: blockchain-oauth-webhook-secret
+
+ingress:
+  enabled: true
+  className: nginx
+  host: auth.consortium.example.com
+  tlsSecretName: blockchain-oauth-tls

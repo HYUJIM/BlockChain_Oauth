@@ -23,6 +23,7 @@ alloy-sol-types = "1"
 axum = "0.8"
 base64 = "0.22"
 dashmap = "6"
+flate2 = "1"
 futures-util = "0.3"
 hex = "0.4"
 k256 = { version = "0.13", features = ["ecdsa", "arithmetic"] }

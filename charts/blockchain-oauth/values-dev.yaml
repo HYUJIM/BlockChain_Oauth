@@ -1,0 +1,34 @@
+# Development / Staging Overlay for ArgoCD GitOps (`blockchain-oauth-dev`)
+global:
+  environment: dev
+
+besu:
+  replicas: 4
+  jvmOpts: "-Xmx512m -XX:+UseG1GC -XX:MaxGCPauseMillis=50"
+  storage:
+    size: 5Gi
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      cpu: "1"
+      memory: 1Gi
+
+nginxGateway:
+  replicas: 1
+  podDisruptionBudget:
+    enabled: false
+
+rustAdapter:
+  replicas: 1
+  autoscaling:
+    enabled: false
+  podDisruptionBudget:
+    enabled: false
+
+rustGc:
+  schedule: "*/10 * * * *"
+
+ingress:
+  enabled: false

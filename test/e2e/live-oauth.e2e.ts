@@ -31,7 +31,11 @@ import {
 } from "../../sdk/src/oauthClient";
 import { getDevWallet } from "../../sdk/src/devKeyring";
 import { OnChainAuthClient, generatePasskeyKeyPair } from "../../sdk/src/authClient";
-import { issueOnChainVerifiableCredential } from "../../sdk/src/w3c";
+import {
+  issueOnChainVerifiableCredential,
+  createVerifiablePresentation,
+  computeCredentialHash,
+} from "../../sdk/src/w3c";
 import { createStatelessOAuthAdapter } from "../../adapter/server";
 
 const SKIP_BFT_KILL = process.env.SKIP_BFT_FAILOVER === "true";
@@ -103,6 +107,13 @@ async function run() {
   assert.equal(await sdk.authServer.hasRole(DEFAULT_ADMIN, deployer.address), false, "Deployer must NOT retain admin");
   assert.equal(await sdk.identityRegistry.hasRole(DEFAULT_ADMIN, deployer.address), false, "Deployer must NOT retain identity admin");
   assert.equal(await sdk.sessionManager.hasRole(DEFAULT_ADMIN, deployer.address), false, "Deployer must NOT retain session admin");
+  assert.ok(sdk.didVcRegistry, "BesuDidVcRegistry must be deployed and present in manifest");
+  assert.equal(await sdk.didVcRegistry.hasRole(DEFAULT_ADMIN, deployer.address), false, "Deployer must NOT retain BesuDidVcRegistry admin");
+  assert.equal(
+    await sdk.didVcRegistry.hasRole(DEFAULT_ADMIN, sdk.manifest.governance.OAuthTimelock),
+    true,
+    "OAuthTimelock must own BesuDidVcRegistry DEFAULT_ADMIN_ROLE"
+  );
   assert.equal(
     await sdk.authServer.hasRole(DEFAULT_ADMIN, sdk.manifest.governance.OAuthTimelock),
     true,
@@ -399,12 +410,21 @@ async function run() {
     assert.equal(aliceDidRes.status, 200);
     assert.ok((aliceDidRes.headers.get("content-type") ?? "").includes("https://w3id.org/did-resolution"));
     const aliceDidJson = (await aliceDidRes.json()) as {
-      didDocument: { "@context": string[]; id: string; verificationMethod: Array<{ blockchainAccountId?: string }> };
+      didDocument: {
+        "@context": string[];
+        id: string;
+        verificationMethod: Array<{ blockchainAccountId?: string }>;
+        service?: Array<{ type: string; serviceEndpoint: string }>;
+      };
       didDocumentMetadata: { deactivated: boolean };
     };
     assert.ok(aliceDidJson.didDocument["@context"].includes("https://www.w3.org/ns/did/v1"));
     assert.equal(aliceDidJson.didDocument.id, `did:besu:13370:${alice.address.toLowerCase()}`);
     assert.equal(aliceDidJson.didDocumentMetadata.deactivated, false);
+    assert.ok(
+      aliceDidJson.didDocument.service?.some((s) => s.type === "DIDCommMessaging"),
+      "Alice W3C DID Document MUST include on-chain BesuDidVcRegistry DIDCommMessaging service!"
+    );
 
     const passkeyDidRes = await fetch(`${baseUrl}/did/did:besu:13370:${loginUser.address.toLowerCase()}`);
     assert.equal(passkeyDidRes.status, 200);
@@ -418,19 +438,86 @@ async function run() {
       "W3C DID Document MUST expose registered FIDO2 P-256 Passkey as JsonWebKey2020!"
     );
 
-    // W3C Verifiable Credentials Data Model v2.0 Issuance & Live On-Chain Verification (`POST /w3c/credentials/verify`)
+    // W3C VCDM v2.0 Issuance + Zero-PII Besu Anchoring + Bitstring Status List v1.0 + VP v2.0 Live Verification!
+    const devStatusListId = ethers.keccak256(ethers.toUtf8Bytes("besu-dev-revocation-list-v1"));
+    const statusIdx = Math.floor(Date.now() / 1000) % 16000;
     const liveVc = await issueOnChainVerifiableCredential(sdk, alice, {
       subjectAddress: loginUser.address,
       ttlSeconds: 3600,
+      anchorOnChain: true,
+      statusListId: devStatusListId,
+      statusListIndex: statusIdx,
+      serviceBaseUrl: baseUrl,
     });
     const vcVerifyRes = await fetch(`${baseUrl}/w3c/credentials/verify`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ verifiableCredential: liveVc }),
+      body: JSON.stringify({ verifiableCredential: liveVc, requireAnchored: true, requireTrustedIssuer: true }),
     });
     assert.equal(vcVerifyRes.status, 200);
-    const vcVerifyJson = (await vcVerifyRes.json()) as { verified: boolean; issuer: string; subject: string };
-    assert.equal(vcVerifyJson.verified, true, "W3C VCDM v2.0 credential MUST verify live on Besu QBFT!");
+    const vcVerifyJson = (await vcVerifyRes.json()) as {
+      verified: boolean;
+      anchored: boolean;
+      issuerAccredited: boolean;
+      issuer: string;
+      subject: string;
+    };
+    assert.equal(vcVerifyJson.verified, true, "W3C VCDM v2.0 anchored credential MUST verify live on Besu QBFT!");
+    assert.equal(vcVerifyJson.anchored, true, "W3C VC MUST be anchored on BesuDidVcRegistry!");
+    assert.equal(vcVerifyJson.issuerAccredited, true, "Alice MUST be accredited W3C Trusted Issuer!");
+
+    // W3C Bitstring Status List v1.0 Live Besu Credential (`GET /w3c/status-list/<listId>`)
+    const statusListRes = await fetch(`${baseUrl}/w3c/status-list/${devStatusListId}`);
+    assert.equal(statusListRes.status, 200);
+    const statusListJson = (await statusListRes.json()) as {
+      type: string[];
+      credentialSubject: { type: string; encodedList: string; bitstringLength: number };
+    };
+    assert.ok(statusListJson.type.includes("BitstringStatusListCredential"));
+    assert.ok(statusListJson.credentialSubject.encodedList.startsWith("u"));
+
+    // W3C Verifiable Presentation v2.0 (`POST /w3c/presentations/verify`)
+    const vpChallenge = `chal-${Date.now()}`;
+    const vpDomain = "verifier.besu.local";
+    const liveVp = await createVerifiablePresentation(sdk, loginUser, {
+      credentials: [liveVc],
+      challenge: vpChallenge,
+      domain: vpDomain,
+      ttlSeconds: 300,
+    });
+    const vpVerifyRes = await fetch(`${baseUrl}/w3c/presentations/verify`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        verifiablePresentation: liveVp,
+        expectedChallenge: vpChallenge,
+        expectedDomain: vpDomain,
+        requireAnchored: true,
+        requireTrustedIssuer: true,
+      }),
+    });
+    assert.equal(vpVerifyRes.status, 200);
+    const vpVerifyJson = (await vpVerifyRes.json()) as { verified: boolean; credentialsVerified: number };
+    assert.equal(vpVerifyJson.verified, true, "W3C VP v2.0 MUST verify live with challenge+domain+anchor!");
+    assert.equal(vpVerifyJson.credentialsVerified, 1);
+
+    // Revoke anchored VC live on Besu -> Bitstring Status List bit flips AND VC verification IMMEDIATELY fails!
+    await (
+      await (sdk.didVcRegistry.connect(alice) as Contract).revokeCredential(
+        computeCredentialHash(liveVc),
+        ethers.keccak256(ethers.toUtf8Bytes("E2E_REVOKE")),
+        TX_OPTS
+      )
+    ).wait();
+    const vcAfterRevoke = await (
+      await fetch(`${baseUrl}/w3c/credentials/verify`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ verifiableCredential: liveVc, requireAnchored: true }),
+      })
+    ).json() as { verified: boolean; reason: string };
+    assert.equal(vcAfterRevoke.verified, false, "Revoked Besu VC MUST immediately fail verification!");
+    assert.equal(vcAfterRevoke.reason, "credential_revoked_on_chain");
 
     // AUDIT-SEC-5: Non-object JSON body (`null` / primitive) MUST return 400 Bad Request, NEVER 500!
     const nullBodyRes = await fetch(`${baseUrl}/oauth/verify-pop`, {

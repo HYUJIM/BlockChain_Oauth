@@ -1,0 +1,142 @@
+groups:
+  - name: besu_qbft_consensus
+    interval: 15s
+    rules:
+      - alert: BesuValidatorDown
+        expr: up{job="besu-qbft-validators"} == 0
+        for: 30s
+        labels:
+          severity: critical
+          component: besu-qbft
+        annotations:
+          summary: "Hyperledger Besu QBFT validator {{ $labels.instance }} is DOWN"
+          description: "Validator {{ $labels.instance }} has been unreachable for 30s. QBFT 4-node cluster tolerates at most f=1 validator fault."
+
+      - alert: BesuQbftQuorumAtRisk
+        expr: count(up{job="besu-qbft-validators"} == 1) < 3
+        for: 15s
+        labels:
+          severity: critical
+          component: besu-qbft
+        annotations:
+          summary: "CRITICAL: Besu QBFT quorum lost (< 3/4 validators healthy)"
+          description: "Fewer than 3 validators are healthy. Block finality is halted until >= 3/4 validators recover."
+
+      - alert: BesuBlockProductionStalled
+        expr: max(increase(ethereum_blockchain_height[30s])) == 0
+        for: 30s
+        labels:
+          severity: critical
+          component: besu-qbft
+        annotations:
+          summary: "Besu QBFT block production stalled for > 30s"
+          description: "No finalized QBFT blocks have been produced in the last 30s."
+
+      - alert: BesuLowPeerCount
+        expr: min(besu_peers_connected_total) < 3
+        for: 1m
+        labels:
+          severity: warning
+          component: besu-qbft
+        annotations:
+          summary: "Besu P2P peer mesh degraded (< 3 peers)"
+          description: "At least one validator has fewer than 3 active permissioned P2P peers."
+
+      - alert: BesuHighJvmHeapUsage
+        expr: (jvm_memory_used_bytes{area="heap"} / jvm_memory_max_bytes{area="heap"}) > 0.85
+        for: 3m
+        labels:
+          severity: warning
+          component: besu-qbft
+        annotations:
+          summary: "Besu JVM heap > 85% on {{ $labels.instance }}"
+          description: "Validator JVM heap saturation may cause G1GC pauses and QBFT round timeouts."
+
+  - name: oauth_oidc_security
+    interval: 10s
+    rules:
+      - alert: OAuthAuthorizationServerPaused
+        expr: oauth_server_paused == 1
+        for: 0s
+        labels:
+          severity: critical
+          component: oauth-security
+        annotations:
+          summary: "EMERGENCY: OAuthAuthorizationServer is PAUSED"
+          description: "GUARDIAN_ROLE triggered emergency circuit-breaker pause on-chain."
+
+      - alert: RefreshTokenReuseBreachDetected
+        expr: increase(oauth_refresh_breaches_total[5m]) > 0
+        for: 0s
+        labels:
+          severity: critical
+          component: oauth-security
+        annotations:
+          summary: "RFC 9700 Refresh Token Reuse Breach detected on-chain"
+          description: "A consumed Refresh Token was replayed. The entire token family has been permanently revoked on-chain."
+
+      - alert: OnChainAccountFrozenSpike
+        expr: increase(oauth_auth_frozen_alerts_total[5m]) > 0
+        for: 0s
+        labels:
+          severity: high
+          component: identity-security
+        annotations:
+          summary: "On-chain identity account freeze triggered"
+          description: "One or more accounts were frozen via OnChainIdentityRegistry; pre-freeze tokens/sessions invalidated."
+
+      - alert: GovernanceUpgradeOrMultisigAction
+        expr: increase(oauth_governance_events_total[5m]) > 0
+        for: 0s
+        labels:
+          severity: critical
+          component: governance
+        annotations:
+          summary: "UUPS Proxy Upgrade / Multisig / Timelock governance event observed"
+          description: "Verify immediately that this governance action matches an authorized change ticket."
+
+  - name: w3c_did_vc_integrity
+    interval: 15s
+    rules:
+      - alert: TrustedIssuerAccreditationChanged
+        expr: increase(oauth_trusted_issuer_updates_total[5m]) > 0
+        for: 0s
+        labels:
+          severity: critical
+          component: w3c-did-vc
+        annotations:
+          summary: "W3C Trusted Issuer accreditation changed on BesuDidVcRegistry"
+          description: "An issuer's accreditation status was modified or emergency-revoked on-chain."
+
+      - alert: CredentialRevocationSpike
+        expr: increase(oauth_vc_revoked_total[5m]) > 10
+        for: 1m
+        labels:
+          severity: high
+          component: w3c-did-vc
+        annotations:
+          summary: "High rate of W3C Verifiable Credential revocations (>10 / 5m)"
+          description: "Investigate potential issuer key compromise or mass revocation event."
+
+  - name: edge_gateway_slo
+    interval: 15s
+    rules:
+      - alert: RustOAuthAdapterDown
+        expr: up{job="rust-oauth-adapter"} == 0
+        for: 30s
+        labels:
+          severity: critical
+          component: rust-edge
+        annotations:
+          summary: "Rust OIDC/OAuth/W3C HTTP Gateway is DOWN"
+          description: "The stateless rust-oauth-adapter scrape target is unreachable."
+
+      - alert: RustAdapterWsNewHeadsStalled
+        expr: increase(rust_adapter_ws_heads_total[1m]) == 0 and on() (max(increase(ethereum_blockchain_height[1m])) > 0)
+        for: 1m
+        labels:
+          severity: warning
+          component: rust-edge
+        annotations:
+          summary: "Rust adapter WebSocket eth_subscribe(newHeads) stalled"
+          description: "Besu is producing blocks but rust-oauth-adapter received 0 WS newHeads events in 1m (fallback HTTP polling active)."

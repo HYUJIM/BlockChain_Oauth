@@ -1,0 +1,60 @@
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: blockchain-oauth-environments
+  namespace: argocd
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+  generators:
+    - list:
+        elements:
+          - env: dev
+            namespace: blockchain-oauth-dev
+            revision: main
+            valuesFile: values-dev.yaml
+            autoPrune: true
+          - env: staging
+            namespace: blockchain-oauth-staging
+            revision: main
+            valuesFile: values-dev.yaml
+            autoPrune: true
+          - env: prod
+            namespace: blockchain-oauth-prod
+            revision: v1.0.0
+            valuesFile: values-prod.yaml
+            autoPrune: false
+  template:
+    metadata:
+      name: "blockchain-oauth-{{ .env }}"
+      labels:
+        app.kubernetes.io/part-of: blockchain-oauth-platform
+        environment: "{{ .env }}"
+    spec:
+      project: blockchain-oauth
+      source:
+        repoURL: https://github.com/HYUJIM/BlockChain_Oauth.git
+        targetRevision: "{{ .revision }}"
+        path: charts/blockchain-oauth
+        helm:
+          releaseName: "blockchain-oauth-{{ .env }}"
+          valueFiles:
+            - values.yaml
+            - "{{ .valuesFile }}"
+      destination:
+        server: https://kubernetes.default.svc
+        namespace: "{{ .namespace }}"
+      syncPolicy:
+        automated:
+          prune: false
+          selfHeal: true
+        syncOptions:
+          - CreateNamespace=false
+          - ServerSideApply=true
+          - ApplyOutOfSyncOnly=true
+          - PruneLast=true
+  templatePatch: |
+    spec:
+      syncPolicy:
+        automated:
+          prune: {{ .autoPrune }}

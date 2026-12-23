@@ -1,0 +1,16 @@
+{{- if and .Values.besu.enabled .Values.besu.podDisruptionBudget.enabled }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "blockchain-oauth.fullname" . }}-besu-pdb
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "blockchain-oauth.labels" . | nindent 4 }}
+    app.kubernetes.io/component: besu-validator
+spec:
+  minAvailable: {{ .Values.besu.podDisruptionBudget.minAvailable }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: besu-validator
+{{- end }}

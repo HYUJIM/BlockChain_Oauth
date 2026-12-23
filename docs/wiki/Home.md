@@ -51,7 +51,7 @@ cp .env.example .env
 - **[Smart Contracts](Smart-Contracts)** — All 12 Solidity `0.8.28` contracts, UUPS proxy layout, bytecode budgets, and Multisig/Timelock governance.
 - **[Blockchain Login & OIDC](Blockchain-Login-and-OIDC)** — W3C DID Core v1.0, W3C Verifiable Credentials v2.0, Hardware FIDO2 & Web Crypto Passkeys (W3C WebAuthn L3 §7.2 P-256), SIWE, Dual-Factor MFA (AAL3), Social Recovery, and atomic OIDC Claims.
 - **[OAuth 2.0 Flows](OAuth-2.0-Flows)** — Complete RFC 6749/7636/7662/7009/8414/8628/9449/9700 on-chain flows and Zero-PII GDPR Vault.
-- **[Security & Threat Model](Security-and-Threat-Model)** — Full red-team hardening log (`SEC-1..6`, `AUTH-SEC-1..9`, `INFRA-SEC-1..2`, `RUST-SEC-1`, `CONTRACT-SEC-1`, `DOCKER-SEC-1`, `AUDIT-SEC-1..5`), 187 static invariants, and 75-trial fuzzing.
+- **[Security & Threat Model](Security-and-Threat-Model)** — Full red-team hardening log (`SEC-1..6`, `AUTH-SEC-1..9`, `INFRA-SEC-1..2`, `RUST-SEC-1`, `CONTRACT-SEC-1`, `DOCKER-SEC-1`, `AUDIT-SEC-1..5`, `OPS-SEC-1..4`), 208 static invariants, and 75-trial fuzzing.
 - **[Rust Edge Services](Rust-Edge-Services)** — `rust-oauth-adapter`, `rust-security-monitor`, `rust-storage-gc`, and live Besu benchmarks vs Node.js.
-- **[Operations & Deployment](Operations-and-Deployment)** — Production deployment checklist, `.env` reference, Prometheus/Grafana, AES-256-CBC encrypted backups, and HA/BFT failover runbook.
+- **[Operations & Deployment](Operations-and-Deployment)** — Production Kubernetes Helm Chart, ArgoCD GitOps (`AppProject`/`ApplicationSet`), PSS `restricted`, Zero-Trust NetworkPolicies, hardened Prometheus/Grafana, AES-256-CBC backups, and HA/BFT failover runbook.
 - **[SDK, Packages & CI](SDK-Packages-and-CI)** — Using `@hyujim/blockchain-oauth-sdk`, GHCR Docker images, Strict-CSP Dashboard, and Multi-Distro Linux CI.

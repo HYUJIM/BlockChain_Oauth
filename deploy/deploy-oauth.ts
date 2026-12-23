@@ -78,6 +78,7 @@ async function isAlreadyDeployed(manifestPath: string): Promise<boolean> {
       existing?.contracts?.SampleResourceVault,
       existing?.contracts?.OnChainIdentityRegistry,
       existing?.contracts?.OnChainSessionManager,
+      existing?.contracts?.BesuDidVcRegistry,
       existing?.governance?.OAuthTimelock,
       existing?.governance?.OAuthMultisig,
     ];
@@ -258,6 +259,15 @@ async function main() {
   await (await authServer.setIdentityRegistry(idProxy.proxyAddress, txOpts)).wait();
   console.log(`  -> Wired OnChainSessionManager + OAuthTokenManager + OAuthAuthorizationServer <-> OnChainIdentityRegistry kill-switch`);
 
+  // 3C. W3C DID Core v1.0, VCDM v2.0 Zero-PII Anchor, Bitstring Status List v1.0 & Trusted Issuer Registry (UUPS)
+  const didVcProxy = await deployUupsProxy(
+    "BesuDidVcRegistry",
+    [deployer.address, guardianAddress, idProxy.proxyAddress],
+    txOpts
+  );
+  const didVcRegistry = await ethers.getContractAt("BesuDidVcRegistry", didVcProxy.proxyAddress);
+  console.log(`  [Core 8/8] BesuDidVcRegistry:       ${didVcProxy.proxyAddress} (impl ${didVcProxy.implementationAddress})`);
+
   // 4. Seed canonical OAuth 2.0 scopes
   console.log(`[deploy-oauth] Seeding ${DEFAULT_SCOPES.length} canonical OAuth 2.0 scopes...`);
   const seededScopes: Record<string, { name: string; scopeId: string; description: string }> = {};
@@ -357,7 +367,31 @@ async function main() {
         .connect(aliceWallet)
         .registerIdentity("alice", profileHash, profileUri, txOpts)
     ).wait();
-    console.log(`  -> Registered dev on-chain identity 'alice' (${aliceWallet.address})`);
+    // Accredit Alice as a dev W3C Trusted Issuer & create default Bitstring Status List (16,384 bits = 2 KB)
+    await (
+      await didVcRegistry.setTrustedIssuer(
+        aliceWallet.address,
+        true,
+        "Besu Consortium Dev Issuer (Alice)",
+        "https://oauth.besu.local/.well-known/openid-configuration",
+        txOpts
+      )
+    ).wait();
+    const defaultStatusListId = ethers.keccak256(ethers.toUtf8Bytes("besu-dev-revocation-list-v1"));
+    await (
+      await didVcRegistry.connect(aliceWallet).createStatusList(defaultStatusListId, 0, 16384, txOpts)
+    ).wait();
+    await (
+      await didVcRegistry
+        .connect(aliceWallet)
+        .setServiceEndpoint(
+          ethers.keccak256(ethers.toUtf8Bytes("didcomm")),
+          "DIDCommMessaging",
+          "https://oauth.besu.local/didcomm",
+          txOpts
+        )
+    ).wait();
+    console.log(`  -> Registered dev on-chain identity 'alice' + W3C Trusted Issuer + Bitstring Status List (${aliceWallet.address})`);
   }
 
   // 7. CRITICAL SECURITY HANDOFF: Transfer ALL Admin & Upgrader roles to OAuthTimelock & RENOUNCE deployer EOA!
@@ -372,6 +406,7 @@ async function main() {
     ["OAuthAuthorizationServer", authServer, [await authServer.SERVER_ADMIN_ROLE()]],
     ["OnChainIdentityRegistry", identityRegistry, [await identityRegistry.IDENTITY_ADMIN_ROLE()]],
     ["OnChainSessionManager", sessionManager, [await sessionManager.SESSION_ADMIN_ROLE()]],
+    ["BesuDidVcRegistry", didVcRegistry, [await didVcRegistry.DID_ADMIN_ROLE()]],
   ] as const) {
     await (await contract.grantRole(DEFAULT_ADMIN, timelockAddr, txOpts)).wait();
     await (await contract.grantRole(UPGRADER, timelockAddr, txOpts)).wait();
@@ -445,6 +480,7 @@ async function main() {
       WebAuthnP256Verifier: webAuthnVerifierAddr,
       OnChainIdentityRegistry: idProxy.proxyAddress,
       OnChainSessionManager: smProxy.proxyAddress,
+      BesuDidVcRegistry: didVcProxy.proxyAddress,
     },
     implementations: {
       OAuthScopeRegistry: srProxy.implementationAddress,
@@ -453,6 +489,7 @@ async function main() {
       OAuthAuthorizationServer: asProxy.implementationAddress,
       OnChainIdentityRegistry: idProxy.implementationAddress,
       OnChainSessionManager: smProxy.implementationAddress,
+      BesuDidVcRegistry: didVcProxy.implementationAddress,
     },
     abis: {
       OAuthMultisig: readArtifactAbi("governance/OAuthMultisig.sol", "OAuthMultisig"),
@@ -464,6 +501,7 @@ async function main() {
       SampleResourceVault: readArtifactAbi("resource/SampleResourceVault.sol", "SampleResourceVault"),
       OnChainIdentityRegistry: readArtifactAbi("auth/OnChainIdentityRegistry.sol", "OnChainIdentityRegistry"),
       OnChainSessionManager: readArtifactAbi("auth/OnChainSessionManager.sol", "OnChainSessionManager"),
+      BesuDidVcRegistry: readArtifactAbi("w3c/BesuDidVcRegistry.sol", "BesuDidVcRegistry"),
     },
     scopes: seededScopes,
     clients: clientsSummary,

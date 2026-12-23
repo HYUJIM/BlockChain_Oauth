@@ -454,6 +454,9 @@
         sessionManager: d.contracts.OnChainSessionManager
           ? new ethers.Contract(d.contracts.OnChainSessionManager, d.abis.OnChainSessionManager, provider)
           : null,
+        didVcRegistry: d.contracts.BesuDidVcRegistry && d.abis.BesuDidVcRegistry
+          ? new ethers.Contract(d.contracts.BesuDidVcRegistry, d.abis.BesuDidVcRegistry, provider)
+          : null,
       };
 
       const chainId = Number.parseInt(chainHex, 16);
@@ -541,6 +544,7 @@
         scopeRegistryProxy: meta.scopeRegistry,
         identityRegistryProxy: state.deployment.contracts.OnChainIdentityRegistry || null,
         sessionManagerProxy: state.deployment.contracts.OnChainSessionManager || null,
+        didVcRegistryProxy: state.deployment.contracts.BesuDidVcRegistry || null,
         sampleResourceVault: state.deployment.contracts.SampleResourceVault,
         pkceMethod: meta.pkceMethod,
       },
@@ -1155,6 +1159,34 @@
               serviceEndpoint: idView.encryptedMetadataUri,
             });
           }
+          let versionNum = BigInt(idView.recoveryEpoch);
+          if (state.contracts.didVcRegistry) {
+            try {
+              const [cMethods, cServices, cVer] = await Promise.all([
+                state.contracts.didVcRegistry.getVerificationMethods(checksum),
+                state.contracts.didVcRegistry.getServiceEndpoints(checksum),
+                state.contracts.didVcRegistry.getDidDocumentVersion(checksum),
+              ]);
+              for (const m of cMethods) {
+                if (!m.active) continue;
+                vms.push({
+                  id: `${canonicalDid}#key-${String(m.keyId).slice(2, 10).toLowerCase()}`,
+                  type: String(m.methodType),
+                  controller: canonicalDid,
+                  publicKeyMultibase: String(m.publicKeyMultibase),
+                });
+              }
+              for (const s of cServices) {
+                if (!s.active || !s.endpointUri) continue;
+                services.push({
+                  id: `${canonicalDid}#svc-${String(s.serviceId).slice(2, 10).toLowerCase()}`,
+                  type: String(s.serviceType),
+                  serviceEndpoint: String(s.endpointUri),
+                });
+              }
+              versionNum += BigInt(cVer[0] || 0n);
+            } catch (_) {}
+          }
           resolution = {
             "@context": "https://w3id.org/did-resolution/v1",
             didDocument: {
@@ -1178,7 +1210,7 @@
               created: new Date(Number(idView.createdAt) * 1000).toISOString(),
               updated: new Date(Number(idView.updatedAt) * 1000).toISOString(),
               deactivated: false,
-              versionId: idView.recoveryEpoch.toString(),
+              versionId: versionNum.toString(),
               canonicalId: canonicalDid,
             },
           };
@@ -1212,6 +1244,89 @@
       addLog("W3C DID Core v1.0 Document 조회 완료", { id: canonicalDid, deactivated: resolution.didDocumentMetadata.deactivated }, "ok");
     } catch (err) {
       el("auth-output").textContent = "W3C DID 조회 오류: " + (err.shortMessage || err.message);
+    }
+  });
+
+  el("btn-auth-w3c-vc").addEventListener("click", async () => {
+    try {
+      const signer = requireSigner();
+      if (!state.contracts.didVcRegistry) throw new Error("BesuDidVcRegistry 컨트랙트가 배포되지 않았습니다.");
+      const chainId = Number(state.deployment.network.chainId);
+      const addr = ethers.getAddress(state.userAddress);
+      const did = `did:besu:${chainId}:${addr.toLowerCase()}`;
+      const identityId = await state.contracts.identityRegistry.getIdentityIdByOwner(addr);
+      let handle = "";
+      let roles = 0n;
+      if (identityId !== ethers.ZeroHash) {
+        const iv = await state.contracts.identityRegistry.getIdentity(identityId);
+        handle = iv.handle;
+        roles = BigInt(iv.roles);
+      }
+      const blk = await state.provider.getBlock("latest");
+      const validFrom = BigInt(blk.timestamp);
+      const validUntil = validFrom + 3600n;
+      const vcId = `urn:uuid:${(crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(16).slice(2)}`)}`;
+      const domain = {
+        name: "OnChainVerifiableCredential",
+        version: "2.0",
+        chainId,
+        verifyingContract: state.deployment.contracts.OnChainIdentityRegistry,
+      };
+      const vcTypes = {
+        VerifiableCredential: [
+          { name: "id", type: "string" },
+          { name: "issuerDid", type: "string" },
+          { name: "subjectDid", type: "string" },
+          { name: "identityId", type: "bytes32" },
+          { name: "handle", type: "string" },
+          { name: "roles", type: "uint256" },
+          { name: "validFrom", type: "uint64" },
+          { name: "validUntil", type: "uint64" },
+        ],
+      };
+      const proofValue = await signer.signTypedData(domain, vcTypes, {
+        id: vcId,
+        issuerDid: did,
+        subjectDid: did,
+        identityId,
+        handle,
+        roles,
+        validFrom,
+        validUntil,
+      });
+      const credentialHash = ethers.keccak256(
+        ethers.AbiCoder.defaultAbiCoder().encode(
+          ["string", "string", "string", "bytes32", "string", "uint256", "uint64", "uint64"],
+          [vcId, did, did, identityId, handle, roles, validFrom, validUntil]
+        )
+      );
+      const schemaHash = ethers.keccak256(ethers.toUtf8Bytes("https://w3id.org/besu-oauth/schemas/OnChainIdentityCredential/v2.0"));
+      const txOpts = state.userSignerKind.includes("EIP-1193") ? {} : TX_OPTS;
+      const tx = await state.contracts.didVcRegistry
+        .connect(signer)
+        .anchorCredential(credentialHash, addr, schemaHash, validFrom, validUntil, ethers.ZeroHash, 0, txOpts);
+      const rc = await tx.wait();
+      const verified = await state.contracts.didVcRegistry.verifyCredentialAnchor(credentialHash);
+      const out = {
+        "@context": ["https://www.w3.org/ns/credentials/v2"],
+        id: vcId,
+        type: ["VerifiableCredential", "OnChainIdentityCredential"],
+        issuer: did,
+        credentialSubject: { id: did, identityId, handle, roles: roles.toString() },
+        onChainAnchor: {
+          credentialHash,
+          txHash: rc.hash,
+          anchored: verified.anchored,
+          valid: verified.valid,
+          issuerAccredited: verified.issuerAccredited,
+        },
+        proof: { type: "EthereumEip712Signature2021", proofValue },
+      };
+      el("auth-output").textContent = JSON.stringify(out, null, 2);
+      addLog("W3C VC v2.0 발급·Besu 온체인 앵커링 & 실시간 검증 완료", { vcId, credentialHash, valid: verified.valid }, "ok");
+    } catch (err) {
+      el("auth-output").textContent = "W3C VC 처리 오류: " + (err.shortMessage || err.message);
+      addLog("W3C VC 처리 오류", err.shortMessage || err.message, "danger");
     }
   });
 

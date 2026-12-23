@@ -1,0 +1,187 @@
+{{- if .Values.besu.enabled }}
+{{- $full := include "blockchain-oauth.fullname" . -}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $full }}-besu-headless
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "blockchain-oauth.labels" . | nindent 4 }}
+    app.kubernetes.io/component: besu-validator
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: besu-validator
+  ports:
+    - name: p2p-tcp
+      port: 30303
+      targetPort: 30303
+      protocol: TCP
+    - name: p2p-udp
+      port: 30303
+      targetPort: 30303
+      protocol: UDP
+    - name: rpc-http
+      port: 8545
+      targetPort: 8545
+      protocol: TCP
+    - name: rpc-ws
+      port: 8546
+      targetPort: 8546
+      protocol: TCP
+    - name: metrics
+      port: 9545
+      targetPort: 9545
+      protocol: TCP
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $full }}-besu
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "blockchain-oauth.labels" . | nindent 4 }}
+    app.kubernetes.io/component: besu-validator
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"
+spec:
+  serviceName: {{ $full }}-besu-headless
+  replicas: {{ .Values.besu.replicas }}
+  podManagementPolicy: Parallel
+  updateStrategy:
+    type: RollingUpdate
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: besu-validator
+  template:
+    metadata:
+      labels:
+        {{- include "blockchain-oauth.labels" . | nindent 8 }}
+        app.kubernetes.io/component: besu-validator
+    spec:
+      serviceAccountName: {{ $full }}-besu
+      automountServiceAccountToken: false
+      {{- with .Values.global.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.besu.securityContext | nindent 8 }}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/instance: {{ .Release.Name }}
+                    app.kubernetes.io/component: besu-validator
+                topologyKey: topology.kubernetes.io/zone
+            - weight: 80
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/instance: {{ .Release.Name }}
+                    app.kubernetes.io/component: besu-validator
+                topologyKey: kubernetes.io/hostname
+      containers:
+        - name: besu
+          image: "{{ .Values.besu.image.repository }}:{{ .Values.besu.image.tag }}"
+          imagePullPolicy: {{ .Values.besu.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.besu.containerSecurityContext | nindent 12 }}
+          env:
+            - name: BESU_OPTS
+              value: {{ .Values.besu.jvmOpts | quote }}
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+          args:
+            - --data-path=/opt/besu/data
+            - --genesis-file=/opt/besu/config/genesis.json
+            - --static-nodes-file=/opt/besu/config/static-nodes.json
+            - --permissions-nodes-config-file-enabled
+            - --permissions-nodes-config-file=/opt/besu/config/permissions_config.toml
+            - --discovery-enabled=false
+            - --p2p-port=30303
+            - --nat-method=NONE
+            - --rpc-http-enabled
+            - --rpc-http-host=0.0.0.0
+            - --rpc-http-port=8545
+            - --rpc-http-api=ETH,NET,QBFT,WEB3
+            - --rpc-http-max-active-connections={{ .Values.besu.maxActiveRpcConnections }}
+            - --rpc-ws-enabled
+            - --rpc-ws-host=0.0.0.0
+            - --rpc-ws-port=8546
+            - --rpc-ws-api=ETH,NET,QBFT,WEB3
+            - --metrics-enabled
+            - --metrics-host=0.0.0.0
+            - --metrics-port=9545
+            - --metrics-protocol=PROMETHEUS
+            - --host-allowlist=localhost,127.0.0.1,{{ $full }}-besu-headless,{{ $full }}-nginx-gateway
+            - --min-gas-price=0
+            - --logging=INFO
+          ports:
+            - name: p2p-tcp
+              containerPort: 30303
+              protocol: TCP
+            - name: p2p-udp
+              containerPort: 30303
+              protocol: UDP
+            - name: rpc-http
+              containerPort: 8545
+              protocol: TCP
+            - name: rpc-ws
+              containerPort: 8546
+              protocol: TCP
+            - name: metrics
+              containerPort: 9545
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /liveness
+              port: 8545
+            initialDelaySeconds: 15
+            periodSeconds: 5
+            timeoutSeconds: 3
+          livenessProbe:
+            tcpSocket:
+              port: 8545
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            timeoutSeconds: 3
+          resources:
+            {{- toYaml .Values.besu.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /opt/besu/data
+            - name: tmp
+              mountPath: /tmp
+            - name: network-config
+              mountPath: /opt/besu/config
+              readOnly: true
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 128Mi
+        - name: network-config
+          configMap:
+            name: {{ .Values.networkConfig.existingConfigMap }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        {{- if .Values.besu.storage.storageClassName }}
+        storageClassName: {{ .Values.besu.storage.storageClassName | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.besu.storage.size }}
+{{- end }}
