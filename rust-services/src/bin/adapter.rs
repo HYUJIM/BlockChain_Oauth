@@ -12,15 +12,17 @@ use base64::Engine as _;
 use blockchain_oauth_rust_services::{
     format_did, keccak256_str, load_manifest, parse_address, parse_b256, parse_bytes4,
     parse_hex_bytes, parse_u256_value, parse_u64_value, resolve_rpc_urls,
-    spawn_ws_new_heads_watcher, DeploymentManifest, IOAuthAuthorizationServerView,
-    IOAuthTokenManagerView, IOnChainIdentityRegistryView, IOnChainSessionManagerView, OidcClaims,
-    PopAssertion, RpcClient, SessionPopAssertion,
+    spawn_ws_new_heads_watcher, DeploymentManifest, IBesuDidVcRegistryView,
+    IOAuthAuthorizationServerView, IOAuthTokenManagerView, IOnChainIdentityRegistryView,
+    IOnChainSessionManagerView, OidcClaims, PopAssertion, RpcClient, SessionPopAssertion,
 };
 use dashmap::DashMap;
+use flate2::{write::GzEncoder, Compression};
 use futures_util::future::join_all;
 use k256::ecdsa::{RecoveryId, Signature, VerifyingKey};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::io::Write as _;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -41,6 +43,7 @@ struct AppState {
     token_manager: Address,
     identity_registry: Address,
     session_manager: Address,
+    did_vc_registry: Option<Address>,
     scope_names_by_hash: HashMap<String, String>,
     base_url: String,
     allow_unsigned_internal: bool,
@@ -57,6 +60,9 @@ struct AppState {
     cache_misses_total: AtomicU64,
     singleflight_coalesced_total: AtomicU64,
     pop_direct_total: AtomicU64,
+    did_resolutions_total: AtomicU64,
+    vc_verifications_total: AtomicU64,
+    vp_verifications_total: AtomicU64,
 }
 
 impl AppState {
@@ -312,16 +318,21 @@ async fn handle_discovery(State(state): State<Arc<AppState>>) -> Response {
                     "scope_registry_contract": format!("{:?}", meta.scopeRegistry),
                     "identity_registry_contract": state.manifest.contracts.OnChainIdentityRegistry,
                     "session_manager_contract": state.manifest.contracts.OnChainSessionManager,
+                    "did_vc_registry_contract": state.manifest.contracts.BesuDidVcRegistry,
                     "userinfo_endpoint": format!("{}/oauth/userinfo", state.base_url),
                     "introspection_endpoint": format!("{}/oauth/introspect", state.base_url),
                     "pop_verification_endpoint": format!("{}/oauth/verify-pop", state.base_url),
                     "session_verification_endpoint": format!("{}/auth/verify-session", state.base_url),
                     "did_resolution_endpoint": format!("{}/did/", state.base_url),
                     "verifiable_credential_verification_endpoint": format!("{}/w3c/credentials/verify", state.base_url),
+                    "verifiable_presentation_verification_endpoint": format!("{}/w3c/presentations/verify", state.base_url),
+                    "bitstring_status_list_endpoint": format!("{}/w3c/status-list/", state.base_url),
                     "w3c_standards_supported": [
                         "DID-Core-1.0",
                         "DID-Resolution-1.0",
                         "VCDM-2.0",
+                        "VP-2.0",
+                        "BitstringStatusList-1.0",
                         "WebAuthn-Level-3",
                         "CAIP-10"
                     ],
@@ -363,6 +374,7 @@ async fn handle_resolve_did(
     AxumPath(raw_did): AxumPath<String>,
 ) -> Response {
     state.requests_total.fetch_add(1, Ordering::Relaxed);
+    state.did_resolutions_total.fetch_add(1, Ordering::Relaxed);
     let chain_id = state.manifest.network.chain_id;
 
     let parsed = match parse_besu_did(&raw_did, chain_id) {
@@ -387,7 +399,8 @@ async fn handle_resolve_did(
     let contexts = json!([
         "https://www.w3.org/ns/did/v1",
         "https://w3id.org/security/suites/jws-2020/v1",
-        "https://w3id.org/security/suites/secp256k1recovery-2020/v2"
+        "https://w3id.org/security/suites/secp256k1recovery-2020/v2",
+        "https://w3id.org/security/multikey/v1"
     ]);
 
     let (identity_id, fallback_addr): (B256, Option<Address>) = match &parsed {
@@ -499,6 +512,10 @@ async fn handle_resolve_did(
             "blockchainAccountId": format!("eip155:{chain_id}:{checksum_addr}")
         })];
         let mut auth_refs = vec![ctrl_key_id.clone()];
+        let mut assertion_refs = vec![ctrl_key_id.clone()];
+        let mut key_agreement_refs: Vec<String> = Vec::new();
+        let mut cap_invocation_refs = vec![ctrl_key_id.clone()];
+        let mut cap_delegation_refs: Vec<String> = Vec::new();
 
         for pk in passkeys.into_iter().flatten() {
             if !pk.active {
@@ -519,7 +536,8 @@ async fn handle_resolve_did(
                     "y": y_b64
                 }
             }));
-            auth_refs.push(vm_id);
+            auth_refs.push(vm_id.clone());
+            assertion_refs.push(vm_id);
         }
 
         let mut aka = vec![
@@ -551,25 +569,92 @@ async fn handle_resolve_did(
             }));
         }
 
+        // Merge on-chain W3C DID Core extensions from BesuDidVcRegistry
+        let mut version_id_num = id_view.recoveryEpoch;
+        let mut updated_sec = id_view.updatedAt;
+        if let Some(did_vc_addr) = state.did_vc_registry {
+            let vm_call = IBesuDidVcRegistryView::getVerificationMethodsCall { controller: owner }.abi_encode();
+            let svc_call = IBesuDidVcRegistryView::getServiceEndpointsCall { controller: owner }.abi_encode();
+            let ver_call = IBesuDidVcRegistryView::getDidDocumentVersionCall { controller: owner }.abi_encode();
+            let (vm_raw, svc_raw, ver_raw) = tokio::join!(
+                state.rpc.eth_call(did_vc_addr, &vm_call),
+                state.rpc.eth_call(did_vc_addr, &svc_call),
+                state.rpc.eth_call(did_vc_addr, &ver_call),
+            );
+            if let Ok(raw) = vm_raw {
+                if let Ok(methods) = IBesuDidVcRegistryView::getVerificationMethodsCall::abi_decode_returns(&raw) {
+                    for m in methods {
+                        if !m.active {
+                            continue;
+                        }
+                        let khex = hex::encode(m.keyId.as_slice());
+                        let vm_id = format!("{canonical_did}#key-{}", &khex[..8]);
+                        vms.push(json!({
+                            "id": vm_id,
+                            "type": m.methodType,
+                            "controller": canonical_did,
+                            "publicKeyMultibase": m.publicKeyMultibase
+                        }));
+                        if (m.relationships & 1) != 0 { auth_refs.push(vm_id.clone()); }
+                        if (m.relationships & 2) != 0 { assertion_refs.push(vm_id.clone()); }
+                        if (m.relationships & 4) != 0 { key_agreement_refs.push(vm_id.clone()); }
+                        if (m.relationships & 8) != 0 { cap_invocation_refs.push(vm_id.clone()); }
+                        if (m.relationships & 16) != 0 { cap_delegation_refs.push(vm_id); }
+                    }
+                }
+            }
+            if let Ok(raw) = svc_raw {
+                if let Ok(svcs) = IBesuDidVcRegistryView::getServiceEndpointsCall::abi_decode_returns(&raw) {
+                    for s in svcs {
+                        if !s.active || s.endpointUri.is_empty() {
+                            continue;
+                        }
+                        let shex = hex::encode(s.serviceId.as_slice());
+                        services.push(json!({
+                            "id": format!("{canonical_did}#svc-{}", &shex[..8]),
+                            "type": s.serviceType,
+                            "serviceEndpoint": s.endpointUri
+                        }));
+                    }
+                }
+            }
+            if let Ok(raw) = ver_raw {
+                if let Ok(v) = IBesuDidVcRegistryView::getDidDocumentVersionCall::abi_decode_returns(&raw) {
+                    version_id_num = version_id_num.saturating_add(v.versionId);
+                    if v.updatedAt > updated_sec {
+                        updated_sec = v.updatedAt;
+                    }
+                }
+            }
+        }
+
+        let mut did_doc = json!({
+            "@context": contexts,
+            "id": canonical_did,
+            "controller": canonical_did,
+            "alsoKnownAs": aka,
+            "verificationMethod": vms,
+            "authentication": auth_refs,
+            "assertionMethod": assertion_refs,
+            "capabilityInvocation": cap_invocation_refs,
+            "service": services
+        });
+        if !key_agreement_refs.is_empty() {
+            did_doc["keyAgreement"] = json!(key_agreement_refs);
+        }
+        if !cap_delegation_refs.is_empty() {
+            did_doc["capabilityDelegation"] = json!(cap_delegation_refs);
+        }
+
         let body = serde_json::to_vec(&json!({
             "@context": "https://w3id.org/did-resolution/v1",
-            "didDocument": {
-                "@context": contexts,
-                "id": canonical_did,
-                "controller": canonical_did,
-                "alsoKnownAs": aka,
-                "verificationMethod": vms,
-                "authentication": auth_refs,
-                "assertionMethod": auth_refs,
-                "capabilityInvocation": [ctrl_key_id],
-                "service": services
-            },
+            "didDocument": did_doc,
             "didResolutionMetadata": { "contentType": "application/did+ld+json" },
             "didDocumentMetadata": {
                 "created": unix_to_iso8601(id_view.createdAt),
-                "updated": unix_to_iso8601(id_view.updatedAt),
+                "updated": unix_to_iso8601(updated_sec),
                 "deactivated": false,
-                "versionId": id_view.recoveryEpoch.to_string(),
+                "versionId": version_id_num.to_string(),
                 "canonicalId": canonical_did
             }
         }))
@@ -627,22 +712,62 @@ async fn handle_resolve_did(
     bytes_response(StatusCode::OK, AxumBytes::from(body), W3C_DID_RESOLUTION_CT)
 }
 
-/// W3C Verifiable Credentials Data Model v2.0 Stateless Verifier (`POST /w3c/credentials/verify`)
-async fn handle_verify_vc(State(state): State<Arc<AppState>>, body: AxumBytes) -> Response {
-    state.requests_total.fetch_add(1, Ordering::Relaxed);
-    let root: Value = match serde_json::from_slice::<Value>(&body) {
-        Ok(v) if v.is_object() => v,
-        _ => return err_json(StatusCode::BAD_REQUEST, "invalid_request", "Expected JSON object body"),
+fn recover_eip712_signer(digest: B256, proof_sig: &str) -> Result<Address, &'static str> {
+    let sig_bytes = parse_hex_bytes(proof_sig).map_err(|_| "invalid_eip712_proof_signature")?;
+    if sig_bytes.len() != 65 {
+        return Err("invalid_eip712_proof_signature");
+    }
+    let rec_idx = match sig_bytes[64] {
+        27 | 0 => 0u8,
+        28 | 1 => 1u8,
+        _ => return Err("invalid_eip712_proof_signature"),
     };
-    let vc = root.get("verifiableCredential").unwrap_or(&root);
+    let sig = Signature::from_slice(&sig_bytes[..64]).map_err(|_| "invalid_eip712_proof_signature")?;
+    let rec_id = RecoveryId::from_byte(rec_idx).ok_or("invalid_eip712_proof_signature")?;
+    let vk = VerifyingKey::recover_from_prehash(digest.as_slice(), &sig, rec_id)
+        .map_err(|_| "invalid_eip712_proof_signature")?;
+    let uncompressed = vk.to_encoded_point(false);
+    let pub_hash = keccak256(&uncompressed.as_bytes()[1..]);
+    Ok(Address::from_slice(&pub_hash.as_slice()[12..]))
+}
 
+fn compute_vc_credential_hash(
+    vc_id: &str,
+    issuer_did: &str,
+    subject_did: &str,
+    identity_id: B256,
+    handle: &str,
+    roles_u256: U256,
+    valid_from: u64,
+    valid_until: u64,
+) -> B256 {
+    let encoded = (
+        vc_id.to_string(),
+        issuer_did.to_string(),
+        subject_did.to_string(),
+        identity_id,
+        handle.to_string(),
+        roles_u256,
+        valid_from,
+        valid_until,
+    )
+        .abi_encode_params();
+    keccak256(encoded)
+}
+
+async fn verify_vc_internal(
+    state: &AppState,
+    vc: &Value,
+    require_anchored: bool,
+    require_trusted_issuer: bool,
+) -> Result<Value, String> {
     let has_ctx = vc
         .get("@context")
         .and_then(|c| c.as_array())
         .map(|arr| arr.iter().any(|x| x.as_str() == Some("https://www.w3.org/ns/credentials/v2")))
         .unwrap_or(false);
     if !has_ctx {
-        return json_val(StatusCode::OK, json!({ "verified": false, "reason": "missing_w3c_vc_v2_context" }));
+        return Ok(json!({ "verified": false, "reason": "missing_w3c_vc_v2_context" }));
     }
     let has_type = vc
         .get("type")
@@ -650,7 +775,7 @@ async fn handle_verify_vc(State(state): State<Arc<AppState>>, body: AxumBytes) -
         .map(|arr| arr.iter().any(|x| x.as_str() == Some("VerifiableCredential")))
         .unwrap_or(false);
     if !has_type {
-        return json_val(StatusCode::OK, json!({ "verified": false, "reason": "missing_verifiable_credential_type" }));
+        return Ok(json!({ "verified": false, "reason": "missing_verifiable_credential_type" }));
     }
 
     let (Some(vc_id), Some(issuer_did), Some(valid_from_s), Some(valid_until_s), Some(subj), Some(proof_sig)) = (
@@ -661,40 +786,37 @@ async fn handle_verify_vc(State(state): State<Arc<AppState>>, body: AxumBytes) -
         vc.get("credentialSubject"),
         vc.pointer("/proof/proofValue").and_then(|v| v.as_str()),
     ) else {
-        return json_val(StatusCode::OK, json!({ "verified": false, "reason": "missing_required_vc_properties" }));
+        return Ok(json!({ "verified": false, "reason": "missing_required_vc_properties" }));
     };
 
     let chain_id = state.manifest.network.chain_id;
     let Some(subject_did) = subj.get("id").and_then(|v| v.as_str()) else {
-        return json_val(StatusCode::OK, json!({ "verified": false, "reason": "missing_subject_did" }));
+        return Ok(json!({ "verified": false, "reason": "missing_subject_did" }));
     };
     let (Ok(ParsedDid::Address(issuer_addr)), Ok(ParsedDid::Address(subject_addr))) = (
         parse_besu_did(issuer_did, chain_id),
         parse_besu_did(subject_did, chain_id),
     ) else {
-        return json_val(StatusCode::OK, json!({ "verified": false, "reason": "invalid_issuer_or_subject_did" }));
+        return Ok(json!({ "verified": false, "reason": "invalid_issuer_or_subject_did" }));
     };
 
     let (Some(valid_from), Some(valid_until)) = (iso8601_to_unix(valid_from_s), iso8601_to_unix(valid_until_s)) else {
-        return json_val(StatusCode::OK, json!({ "verified": false, "reason": "invalid_validity_timestamps" }));
+        return Ok(json!({ "verified": false, "reason": "invalid_validity_timestamps" }));
     };
     if valid_until <= valid_from {
-        return json_val(StatusCode::OK, json!({ "verified": false, "reason": "invalid_validity_timestamps" }));
+        return Ok(json!({ "verified": false, "reason": "invalid_validity_timestamps" }));
     }
 
-    let (_, now_ts) = match state.rpc.block_number_and_timestamp().await {
-        Ok(v) => v,
-        Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e),
-    };
+    let (_, now_ts) = state.rpc.block_number_and_timestamp().await?;
     if now_ts < valid_from {
-        return json_val(StatusCode::OK, json!({ "verified": false, "reason": "credential_not_yet_valid" }));
+        return Ok(json!({ "verified": false, "reason": "credential_not_yet_valid" }));
     }
     if now_ts >= valid_until {
-        return json_val(StatusCode::OK, json!({ "verified": false, "reason": "credential_expired" }));
+        return Ok(json!({ "verified": false, "reason": "credential_expired" }));
     }
 
     let Ok(identity_id) = parse_b256(subj.get("identityId").and_then(|v| v.as_str()).unwrap_or("")) else {
-        return json_val(StatusCode::OK, json!({ "verified": false, "reason": "invalid_identity_id" }));
+        return Ok(json!({ "verified": false, "reason": "invalid_identity_id" }));
     };
     let handle = subj.get("handle").and_then(|v| v.as_str()).unwrap_or("");
     let roles_u256 = subj
@@ -703,7 +825,6 @@ async fn handle_verify_vc(State(state): State<Arc<AppState>>, body: AxumBytes) -
         .and_then(parse_u256_value)
         .unwrap_or(U256::ZERO);
 
-    // Compute exact EIP-712 digest matching `sdk/src/w3c.ts`
     let domain_typehash = keccak256_str("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
     let domain_sep = keccak256(
         (
@@ -739,33 +860,24 @@ async fn handle_verify_vc(State(state): State<Arc<AppState>>, body: AxumBytes) -
     eip712_buf[34..66].copy_from_slice(struct_hash.as_slice());
     let digest = keccak256(eip712_buf);
 
-    let Ok(sig_bytes) = parse_hex_bytes(proof_sig) else {
-        return json_val(StatusCode::OK, json!({ "verified": false, "reason": "invalid_eip712_proof_signature" }));
+    let recovered_addr = match recover_eip712_signer(digest, proof_sig) {
+        Ok(a) => a,
+        Err(reason) => return Ok(json!({ "verified": false, "reason": reason })),
     };
-    if sig_bytes.len() != 65 {
-        return json_val(StatusCode::OK, json!({ "verified": false, "reason": "invalid_eip712_proof_signature" }));
-    }
-    let v_byte = sig_bytes[64];
-    let rec_idx = match v_byte {
-        27 | 0 => 0u8,
-        28 | 1 => 1u8,
-        _ => return json_val(StatusCode::OK, json!({ "verified": false, "reason": "invalid_eip712_proof_signature" })),
-    };
-    let (Ok(sig), Some(rec_id)) = (
-        Signature::from_slice(&sig_bytes[..64]),
-        RecoveryId::from_byte(rec_idx),
-    ) else {
-        return json_val(StatusCode::OK, json!({ "verified": false, "reason": "invalid_eip712_proof_signature" }));
-    };
-    let Ok(vk) = VerifyingKey::recover_from_prehash(digest.as_slice(), &sig, rec_id) else {
-        return json_val(StatusCode::OK, json!({ "verified": false, "reason": "invalid_eip712_proof_signature" }));
-    };
-    let uncompressed = vk.to_encoded_point(false);
-    let pub_hash = keccak256(&uncompressed.as_bytes()[1..]);
-    let recovered_addr = Address::from_slice(&pub_hash.as_slice()[12..]);
     if recovered_addr != issuer_addr {
-        return json_val(StatusCode::OK, json!({ "verified": false, "reason": "proof_signer_mismatch" }));
+        return Ok(json!({ "verified": false, "reason": "proof_signer_mismatch" }));
     }
+
+    let cred_hash = compute_vc_credential_hash(
+        vc_id,
+        issuer_did,
+        subject_did,
+        identity_id,
+        handle,
+        roles_u256,
+        valid_from,
+        valid_until,
+    );
 
     let ic = IOnChainIdentityRegistryView::isOwnerUsableForIssuedAtCall {
         owner: issuer_addr,
@@ -791,20 +903,355 @@ async fn handle_verify_vc(State(state): State<Arc<AppState>>, body: AxumBytes) -
         .unwrap_or(false);
 
     if !issuer_ok {
-        return json_val(StatusCode::OK, json!({ "verified": false, "reason": "issuer_revoked_or_frozen_on_chain" }));
+        return Ok(json!({ "verified": false, "reason": "issuer_revoked_or_frozen_on_chain" }));
     }
     if !subject_ok {
-        return json_val(StatusCode::OK, json!({ "verified": false, "reason": "subject_revoked_or_frozen_on_chain" }));
+        return Ok(json!({ "verified": false, "reason": "subject_revoked_or_frozen_on_chain" }));
+    }
+
+    let mut anchored = false;
+    let mut issuer_accredited = false;
+    if let Some(did_vc_addr) = state.did_vc_registry {
+        let ac = IBesuDidVcRegistryView::verifyCredentialAnchorCall {
+            credentialHash: cred_hash,
+        }
+        .abi_encode();
+        let tc = IBesuDidVcRegistryView::isTrustedIssuerCall { issuer: issuer_addr }.abi_encode();
+        let (araw, traw) = tokio::join!(
+            state.rpc.eth_call(did_vc_addr, &ac),
+            state.rpc.eth_call(did_vc_addr, &tc)
+        );
+        if let Ok(raw) = traw {
+            issuer_accredited = IBesuDidVcRegistryView::isTrustedIssuerCall::abi_decode_returns(&raw).unwrap_or(false);
+        }
+        if let Ok(raw) = araw {
+            if let Ok(av) = IBesuDidVcRegistryView::verifyCredentialAnchorCall::abi_decode_returns(&raw) {
+                anchored = av.anchored;
+                if require_trusted_issuer && !issuer_accredited {
+                    return Ok(json!({ "verified": false, "anchored": anchored, "issuerAccredited": issuer_accredited, "credentialHash": format!("{cred_hash:?}"), "reason": "issuer_not_accredited" }));
+                }
+                if require_anchored && !anchored {
+                    return Ok(json!({ "verified": false, "anchored": false, "issuerAccredited": issuer_accredited, "credentialHash": format!("{cred_hash:?}"), "reason": "credential_not_anchored_on_chain" }));
+                }
+                if anchored {
+                    if av.issuer != issuer_addr {
+                        return Ok(json!({ "verified": false, "anchored": true, "reason": "anchor_issuer_mismatch" }));
+                    }
+                    if av.subject != subject_addr {
+                        return Ok(json!({ "verified": false, "anchored": true, "reason": "anchor_subject_mismatch" }));
+                    }
+                    if av.status == 3 || av.statusBitSet {
+                        return Ok(json!({ "verified": false, "anchored": true, "reason": "credential_revoked_on_chain" }));
+                    }
+                    if av.status == 2 {
+                        return Ok(json!({ "verified": false, "anchored": true, "reason": "credential_suspended_on_chain" }));
+                    }
+                    if !av.valid {
+                        return Ok(json!({ "verified": false, "anchored": true, "reason": "credential_anchor_invalid" }));
+                    }
+                }
+            }
+        }
+    } else if require_anchored || require_trusted_issuer {
+        return Ok(json!({ "verified": false, "reason": "did_vc_registry_unavailable" }));
+    }
+
+    Ok(json!({
+        "verified": true,
+        "issuer": format_did(chain_id, issuer_addr),
+        "subject": format_did(chain_id, subject_addr),
+        "credentialHash": format!("{cred_hash:?}"),
+        "anchored": anchored,
+        "issuerAccredited": issuer_accredited
+    }))
+}
+
+/// W3C Verifiable Credentials Data Model v2.0 Stateless Verifier (`POST /w3c/credentials/verify`)
+async fn handle_verify_vc(State(state): State<Arc<AppState>>, body: AxumBytes) -> Response {
+    state.requests_total.fetch_add(1, Ordering::Relaxed);
+    state.vc_verifications_total.fetch_add(1, Ordering::Relaxed);
+    let root: Value = match serde_json::from_slice::<Value>(&body) {
+        Ok(v) if v.is_object() => v,
+        _ => return err_json(StatusCode::BAD_REQUEST, "invalid_request", "Expected JSON object body"),
+    };
+    let vc = root.get("verifiableCredential").unwrap_or(&root);
+    let req_anchored = root.get("requireAnchored").and_then(|v| v.as_bool()).unwrap_or(false);
+    let req_trusted = root.get("requireTrustedIssuer").and_then(|v| v.as_bool()).unwrap_or(false);
+
+    match verify_vc_internal(&state, vc, req_anchored, req_trusted).await {
+        Ok(val) => json_val(StatusCode::OK, val),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e),
+    }
+}
+
+/// W3C Verifiable Presentation v2.0 Verifier (`POST /w3c/presentations/verify`)
+async fn handle_verify_vp(State(state): State<Arc<AppState>>, body: AxumBytes) -> Response {
+    state.requests_total.fetch_add(1, Ordering::Relaxed);
+    state.vp_verifications_total.fetch_add(1, Ordering::Relaxed);
+    let root: Value = match serde_json::from_slice::<Value>(&body) {
+        Ok(v) if v.is_object() => v,
+        _ => return err_json(StatusCode::BAD_REQUEST, "invalid_request", "Expected JSON object body"),
+    };
+    let vp = root.get("verifiablePresentation").unwrap_or(&root);
+    let expected_challenge = root.get("expectedChallenge").and_then(|v| v.as_str());
+    let expected_domain = root.get("expectedDomain").and_then(|v| v.as_str());
+    let require_binding = root.get("requireHolderBinding").and_then(|v| v.as_bool()).unwrap_or(true);
+    let req_anchored = root.get("requireAnchored").and_then(|v| v.as_bool()).unwrap_or(false);
+    let req_trusted = root.get("requireTrustedIssuer").and_then(|v| v.as_bool()).unwrap_or(false);
+
+    let has_ctx = vp
+        .get("@context")
+        .and_then(|c| c.as_array())
+        .map(|arr| arr.iter().any(|x| x.as_str() == Some("https://www.w3.org/ns/credentials/v2")))
+        .unwrap_or(false);
+    if !has_ctx {
+        return json_val(StatusCode::OK, json!({ "verified": false, "reason": "missing_w3c_vc_v2_context" }));
+    }
+    let has_type = vp
+        .get("type")
+        .and_then(|t| t.as_array())
+        .map(|arr| arr.iter().any(|x| x.as_str() == Some("VerifiablePresentation")))
+        .unwrap_or(false);
+    if !has_type {
+        return json_val(StatusCode::OK, json!({ "verified": false, "reason": "missing_verifiable_presentation_type" }));
+    }
+
+    let (Some(holder_did), Some(vcs), Some(challenge), Some(domain), Some(valid_until_s), Some(proof_sig)) = (
+        vp.get("holder").and_then(|v| v.as_str()),
+        vp.get("verifiableCredential").and_then(|v| v.as_array()),
+        vp.pointer("/proof/challenge").and_then(|v| v.as_str()),
+        vp.pointer("/proof/domain").and_then(|v| v.as_str()),
+        vp.pointer("/proof/validUntil").and_then(|v| v.as_str()),
+        vp.pointer("/proof/proofValue").and_then(|v| v.as_str()),
+    ) else {
+        return json_val(StatusCode::OK, json!({ "verified": false, "reason": "missing_required_vp_properties" }));
+    };
+    if vcs.is_empty() {
+        return json_val(StatusCode::OK, json!({ "verified": false, "reason": "missing_required_vp_properties" }));
+    }
+    if let Some(exp_c) = expected_challenge {
+        if challenge != exp_c {
+            return json_val(StatusCode::OK, json!({ "verified": false, "reason": "vp_challenge_mismatch" }));
+        }
+    }
+    if let Some(exp_d) = expected_domain {
+        if domain != exp_d {
+            return json_val(StatusCode::OK, json!({ "verified": false, "reason": "vp_domain_mismatch" }));
+        }
+    }
+
+    let chain_id = state.manifest.network.chain_id;
+    let Ok(ParsedDid::Address(holder_addr)) = parse_besu_did(holder_did, chain_id) else {
+        return json_val(StatusCode::OK, json!({ "verified": false, "reason": "invalid_holder_did" }));
+    };
+    let Some(valid_until) = iso8601_to_unix(valid_until_s) else {
+        return json_val(StatusCode::OK, json!({ "verified": false, "reason": "invalid_vp_valid_until" }));
+    };
+    let (_, now_ts) = match state.rpc.block_number_and_timestamp().await {
+        Ok(v) => v,
+        Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e),
+    };
+    if now_ts >= valid_until {
+        return json_val(StatusCode::OK, json!({ "verified": false, "reason": "vp_expired" }));
+    }
+
+    // Compute credentialsHash = keccak256(abi.encodePacked(bytes32[])) matching ethers.solidityPackedKeccak256
+    let mut packed_hashes = Vec::with_capacity(vcs.len() * 32);
+    for vc in vcs {
+        let (Some(vid), Some(idid), Some(vf_s), Some(vu_s), Some(subj)) = (
+            vc.get("id").and_then(|v| v.as_str()),
+            vc.get("issuer").and_then(|v| v.as_str()),
+            vc.get("validFrom").and_then(|v| v.as_str()),
+            vc.get("validUntil").and_then(|v| v.as_str()),
+            vc.get("credentialSubject"),
+        ) else {
+            return json_val(StatusCode::OK, json!({ "verified": false, "reason": "embedded_vc_failed:missing_required_vc_properties" }));
+        };
+        let sdid = subj.get("id").and_then(|v| v.as_str()).unwrap_or("");
+        let Ok(iid) = parse_b256(subj.get("identityId").and_then(|v| v.as_str()).unwrap_or("")) else {
+            return json_val(StatusCode::OK, json!({ "verified": false, "reason": "embedded_vc_failed:invalid_identity_id" }));
+        };
+        let handle = subj.get("handle").and_then(|v| v.as_str()).unwrap_or("");
+        let roles = subj
+            .get("roles")
+            .ok_or_else(|| "missing".to_string())
+            .and_then(parse_u256_value)
+            .unwrap_or(U256::ZERO);
+        let vf = iso8601_to_unix(vf_s).unwrap_or(0);
+        let vu = iso8601_to_unix(vu_s).unwrap_or(0);
+        let h = compute_vc_credential_hash(vid, idid, sdid, iid, handle, roles, vf, vu);
+        packed_hashes.extend_from_slice(h.as_slice());
+    }
+    let credentials_hash = keccak256(&packed_hashes);
+
+    let verifying_contract = state.did_vc_registry.unwrap_or(state.identity_registry);
+    let domain_typehash = keccak256_str("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
+    let domain_sep = keccak256(
+        (
+            domain_typehash,
+            keccak256_str("OnChainVerifiablePresentation"),
+            keccak256_str("2.0"),
+            U256::from(chain_id),
+            verifying_contract,
+        )
+            .abi_encode(),
+    );
+    let vp_typehash = keccak256_str(
+        "VerifiablePresentation(string holderDid,string challenge,string domain,bytes32 credentialsHash,uint64 validUntil)",
+    );
+    let struct_hash = keccak256(
+        (
+            vp_typehash,
+            keccak256_str(holder_did),
+            keccak256_str(challenge),
+            keccak256_str(domain),
+            credentials_hash,
+            U256::from(valid_until),
+        )
+            .abi_encode(),
+    );
+    let mut eip712_buf = [0u8; 66];
+    eip712_buf[0] = 0x19;
+    eip712_buf[1] = 0x01;
+    eip712_buf[2..34].copy_from_slice(domain_sep.as_slice());
+    eip712_buf[34..66].copy_from_slice(struct_hash.as_slice());
+    let digest = keccak256(eip712_buf);
+
+    let recovered = match recover_eip712_signer(digest, proof_sig) {
+        Ok(a) => a,
+        Err(_) => return json_val(StatusCode::OK, json!({ "verified": false, "reason": "invalid_vp_eip712_signature" })),
+    };
+    if recovered != holder_addr {
+        return json_val(StatusCode::OK, json!({ "verified": false, "reason": "vp_holder_signature_mismatch" }));
+    }
+
+    let hc = IOnChainIdentityRegistryView::isOwnerUsableForIssuedAtCall {
+        owner: holder_addr,
+        issuedAt: now_ts,
+    }
+    .abi_encode();
+    let holder_ok = state
+        .rpc
+        .eth_call(state.identity_registry, &hc)
+        .await
+        .ok()
+        .and_then(|r| IOnChainIdentityRegistryView::isOwnerUsableForIssuedAtCall::abi_decode_returns(&r).ok())
+        .unwrap_or(false);
+    if !holder_ok {
+        return json_val(StatusCode::OK, json!({ "verified": false, "reason": "vp_holder_frozen_or_deactivated" }));
+    }
+
+    let canonical_holder = format_did(chain_id, holder_addr);
+    for vc in vcs {
+        match verify_vc_internal(&state, vc, req_anchored, req_trusted).await {
+            Ok(v) => {
+                if !v.get("verified").and_then(|b| b.as_bool()).unwrap_or(false) {
+                    let r = v.get("reason").and_then(|s| s.as_str()).unwrap_or("unknown");
+                    return json_val(StatusCode::OK, json!({ "verified": false, "reason": format!("embedded_vc_failed:{r}") }));
+                }
+                if require_binding && v.get("subject").and_then(|s| s.as_str()) != Some(canonical_holder.as_str()) {
+                    return json_val(StatusCode::OK, json!({ "verified": false, "reason": "vp_holder_subject_mismatch" }));
+                }
+            }
+            Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e),
+        }
     }
 
     json_val(
         StatusCode::OK,
         json!({
             "verified": true,
-            "issuer": format_did(chain_id, issuer_addr),
-            "subject": format_did(chain_id, subject_addr)
+            "holder": canonical_holder,
+            "credentialsVerified": vcs.len()
         }),
     )
+}
+
+/// W3C Bitstring Status List v1.0 Live Besu Credential (`GET /w3c/status-list/{list_id}`)
+async fn handle_status_list(
+    State(state): State<Arc<AppState>>,
+    AxumPath(raw_list_id): AxumPath<String>,
+) -> Response {
+    state.requests_total.fetch_add(1, Ordering::Relaxed);
+    let Some(did_vc_addr) = state.did_vc_registry else {
+        return err_json(StatusCode::NOT_FOUND, "not_found", "BesuDidVcRegistry not configured");
+    };
+    let Ok(list_id) = parse_b256(raw_list_id.trim()) else {
+        return err_json(StatusCode::BAD_REQUEST, "invalid_request", "listId must be 32-byte hex");
+    };
+
+    let meta_call = IBesuDidVcRegistryView::getStatusListCall { listId: list_id }.abi_encode();
+    let list_view = match state.rpc.eth_call(did_vc_addr, &meta_call).await {
+        Ok(raw) => match IBesuDidVcRegistryView::getStatusListCall::abi_decode_returns(&raw) {
+            Ok(v) => v,
+            Err(_) => return err_json(StatusCode::NOT_FOUND, "not_found", "Status list not found"),
+        },
+        Err(_) => return err_json(StatusCode::NOT_FOUND, "not_found", "Status list not found"),
+    };
+
+    let total_bits = list_view.size as usize;
+    let total_words = list_view.size / 256;
+    let words_call = IBesuDidVcRegistryView::getStatusListWordsCall {
+        listId: list_id,
+        startWord: 0,
+        wordCount: total_words,
+    }
+    .abi_encode();
+    let words = match state.rpc.eth_call(did_vc_addr, &words_call).await {
+        Ok(raw) => IBesuDidVcRegistryView::getStatusListWordsCall::abi_decode_returns(&raw).unwrap_or_default(),
+        Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e),
+    };
+
+    let mut raw_bytes = vec![0u8; total_bits / 8];
+    for (w_idx, word) in words.iter().enumerate() {
+        if word.is_zero() {
+            continue;
+        }
+        for b in 0..256usize {
+            if word.bit(b) {
+                let bit_index = w_idx * 256 + b;
+                raw_bytes[bit_index >> 3] |= 0x80u8 >> (bit_index & 7);
+            }
+        }
+    }
+
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    if encoder.write_all(&raw_bytes).is_err() {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "gzip compression error");
+    }
+    let Ok(compressed) = encoder.finish() else {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "gzip finalize error");
+    };
+    let encoded_list = format!(
+        "u{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&compressed)
+    );
+    let chain_id = state.manifest.network.chain_id;
+    let id_url = format!("{}/w3c/status-list/{list_id:?}", state.base_url);
+    let purpose = if list_view.purpose == 1 { "suspension" } else { "revocation" };
+    let valid_from = if list_view.updatedAt > 0 {
+        list_view.updatedAt
+    } else {
+        list_view.createdAt
+    };
+
+    let body = serde_json::to_vec(&json!({
+        "@context": ["https://www.w3.org/ns/credentials/v2"],
+        "id": id_url,
+        "type": ["VerifiableCredential", "BitstringStatusListCredential"],
+        "issuer": format_did(chain_id, list_view.issuer),
+        "validFrom": unix_to_iso8601(valid_from),
+        "credentialSubject": {
+            "id": format!("{id_url}#list"),
+            "type": "BitstringStatusList",
+            "statusPurpose": purpose,
+            "encodedList": encoded_list,
+            "statusSize": 1,
+            "bitstringLength": total_bits
+        }
+    }))
+    .unwrap_or_default();
+    bytes_response(StatusCode::OK, AxumBytes::from(body), "application/vc+ld+json; charset=utf-8")
 }
 
 async fn handle_introspect(
@@ -1190,6 +1637,15 @@ async fn handle_metrics(State(state): State<Arc<AppState>>) -> Response {
          # HELP rust_adapter_pop_direct_total Direct uncached cryptographic PoP verifications\n\
          # TYPE rust_adapter_pop_direct_total counter\n\
          rust_adapter_pop_direct_total {}\n\
+         # HELP rust_adapter_did_resolutions_total Total W3C DID Core v1.0 resolutions\n\
+         # TYPE rust_adapter_did_resolutions_total counter\n\
+         rust_adapter_did_resolutions_total {}\n\
+         # HELP rust_adapter_vc_verifications_total Total W3C VCDM v2.0 credential verifications\n\
+         # TYPE rust_adapter_vc_verifications_total counter\n\
+         rust_adapter_vc_verifications_total {}\n\
+         # HELP rust_adapter_vp_verifications_total Total W3C Verifiable Presentation v2.0 verifications\n\
+         # TYPE rust_adapter_vp_verifications_total counter\n\
+         rust_adapter_vp_verifications_total {}\n\
          # HELP rust_adapter_ws_heads_total WebSocket eth_subscribe(newHeads) notifications received\n\
          # TYPE rust_adapter_ws_heads_total counter\n\
          rust_adapter_ws_heads_total {}\n\
@@ -1201,6 +1657,9 @@ async fn handle_metrics(State(state): State<Arc<AppState>>) -> Response {
         state.cache_misses_total.load(Ordering::Relaxed),
         state.singleflight_coalesced_total.load(Ordering::Relaxed),
         state.pop_direct_total.load(Ordering::Relaxed),
+        state.did_resolutions_total.load(Ordering::Relaxed),
+        state.vc_verifications_total.load(Ordering::Relaxed),
+        state.vp_verifications_total.load(Ordering::Relaxed),
         state.ws_heads_total.load(Ordering::Relaxed),
         state.current_block.load(Ordering::Relaxed),
     );
@@ -1303,6 +1762,11 @@ async fn main() {
     let token_manager = parse_address(&manifest.contracts.OAuthTokenManager).expect("tokenManager addr");
     let identity_registry = parse_address(&manifest.contracts.OnChainIdentityRegistry).expect("identityRegistry addr");
     let session_manager = parse_address(&manifest.contracts.OnChainSessionManager).expect("sessionManager addr");
+    let did_vc_registry = manifest
+        .contracts
+        .BesuDidVcRegistry
+        .as_deref()
+        .and_then(|s| parse_address(s).ok());
 
     let mut scope_names_by_hash = HashMap::new();
     for entry in manifest.scopes.values() {
@@ -1322,6 +1786,7 @@ async fn main() {
         token_manager,
         identity_registry,
         session_manager,
+        did_vc_registry,
         scope_names_by_hash,
         base_url: format!("http://{host}:{port}"),
         allow_unsigned_internal,
@@ -1336,6 +1801,9 @@ async fn main() {
         cache_misses_total: AtomicU64::new(0),
         singleflight_coalesced_total: AtomicU64::new(0),
         pop_direct_total: AtomicU64::new(0),
+        did_resolutions_total: AtomicU64::new(0),
+        vc_verifications_total: AtomicU64::new(0),
+        vp_verifications_total: AtomicU64::new(0),
     });
 
     if state.cache_enabled {
@@ -1380,6 +1848,8 @@ async fn main() {
         .route("/.well-known/openid-configuration", get(handle_discovery))
         .route("/did/{*did}", get(handle_resolve_did))
         .route("/w3c/credentials/verify", post(handle_verify_vc))
+        .route("/w3c/presentations/verify", post(handle_verify_vp))
+        .route("/w3c/status-list/{list_id}", get(handle_status_list))
         .route("/oauth/introspect", post(handle_introspect))
         .route("/oauth/verify-pop", post(handle_verify_pop))
         .route("/oauth/userinfo", get(handle_userinfo).post(handle_userinfo))

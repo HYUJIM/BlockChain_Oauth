@@ -1,15 +1,18 @@
 import crypto from "node:crypto";
-import { ethers, Signer } from "ethers";
-import { OnChainOAuthClient } from "./oauthClient";
+import zlib from "node:zlib";
+import { ethers, Contract, Signer } from "ethers";
+import { OnChainOAuthClient, TX_OPTS } from "./oauthClient";
 import { formatDid } from "./authClient";
 
 export const W3C_DID_CONTEXTS = [
   "https://www.w3.org/ns/did/v1",
   "https://w3id.org/security/suites/jws-2020/v1",
   "https://w3id.org/security/suites/secp256k1recovery-2020/v2",
+  "https://w3id.org/security/multikey/v1",
 ] as const;
 
 export const W3C_VC_V2_CONTEXT = "https://www.w3.org/ns/credentials/v2";
+export const W3C_BITSTRING_STATUS_LIST_TYPE = "BitstringStatusListEntry";
 export const W3C_DID_RESOLUTION_CONTENT_TYPE =
   'application/ld+json; profile="https://w3id.org/did-resolution"; charset=utf-8';
 
@@ -20,9 +23,10 @@ export type ParsedBesuDid =
 
 export interface DidVerificationMethod {
   id: string;
-  type: "EcdsaSecp256k1RecoveryMethod2020" | "JsonWebKey2020";
+  type: string;
   controller: string;
   blockchainAccountId?: string;
+  publicKeyMultibase?: string;
   publicKeyJwk?: {
     kty: "EC";
     crv: "P-256";
@@ -45,7 +49,9 @@ export interface W3cDidDocument {
   verificationMethod?: DidVerificationMethod[];
   authentication?: string[];
   assertionMethod?: string[];
+  keyAgreement?: string[];
   capabilityInvocation?: string[];
+  capabilityDelegation?: string[];
   service?: DidServiceEndpoint[];
 }
 
@@ -86,9 +92,14 @@ export interface OnChainVerifiableCredential {
   };
   credentialStatus: {
     id: string;
-    type: "OnChainIdentityRegistryStatus2026";
+    type: "OnChainIdentityRegistryStatus2026" | "BitstringStatusListEntry";
+    statusPurpose?: "revocation" | "suspension";
+    statusListIndex?: string;
+    statusListCredential?: string;
     chainId: number;
     registryContract: string;
+    didVcRegistryContract?: string;
+    credentialHash?: string;
   };
   proof: {
     type: "EthereumEip712Signature2021";
@@ -105,6 +116,45 @@ export interface OnChainVerifiableCredential {
   };
 }
 
+export interface OnChainVerifiablePresentation {
+  "@context": string[];
+  type: string[];
+  holder: string;
+  verifiableCredential: OnChainVerifiableCredential[];
+  proof: {
+    type: "EthereumEip712Signature2021";
+    created: string;
+    proofPurpose: "authentication";
+    verificationMethod: string;
+    challenge: string;
+    domain: string;
+    validUntil: string;
+    eip712Domain: {
+      name: "OnChainVerifiablePresentation";
+      version: "2.0";
+      chainId: number;
+      verifyingContract: string;
+    };
+    proofValue: string;
+  };
+}
+
+export interface BitstringStatusListCredential {
+  "@context": string[];
+  id: string;
+  type: ["VerifiableCredential", "BitstringStatusListCredential"];
+  issuer: string;
+  validFrom: string;
+  credentialSubject: {
+    id: string;
+    type: "BitstringStatusList";
+    statusPurpose: "revocation" | "suspension";
+    encodedList: string;
+    statusSize: 1;
+    bitstringLength: number;
+  };
+}
+
 export const W3C_VC_EIP712_TYPES = {
   VerifiableCredential: [
     { name: "id", type: "string" },
@@ -117,6 +167,58 @@ export const W3C_VC_EIP712_TYPES = {
     { name: "validUntil", type: "uint64" },
   ],
 };
+
+export const W3C_VP_EIP712_TYPES = {
+  VerifiablePresentation: [
+    { name: "holderDid", type: "string" },
+    { name: "challenge", type: "string" },
+    { name: "domain", type: "string" },
+    { name: "credentialsHash", type: "bytes32" },
+    { name: "validUntil", type: "uint64" },
+  ],
+};
+
+export const DEFAULT_VC_SCHEMA_HASH = ethers.keccak256(
+  ethers.toUtf8Bytes("https://w3id.org/besu-oauth/schemas/OnChainIdentityCredential/v2.0")
+);
+
+export function computeCredentialHash(vc: {
+  id: string;
+  issuer: string;
+  validFrom: string;
+  validUntil: string;
+  credentialSubject: {
+    id: string;
+    identityId: string;
+    handle?: string;
+    roles?: string | bigint;
+  };
+}): string {
+  const validFromSec = isoToUnix(vc.validFrom) ?? 0;
+  const validUntilSec = isoToUnix(vc.validUntil) ?? 0;
+  return ethers.keccak256(
+    ethers.AbiCoder.defaultAbiCoder().encode(
+      ["string", "string", "string", "bytes32", "string", "uint256", "uint64", "uint64"],
+      [
+        vc.id,
+        vc.issuer,
+        vc.credentialSubject.id,
+        vc.credentialSubject.identityId,
+        vc.credentialSubject.handle ?? "",
+        BigInt(vc.credentialSubject.roles ?? "0"),
+        BigInt(validFromSec),
+        BigInt(validUntilSec),
+      ]
+    )
+  );
+}
+
+export function computePresentationCredentialsHash(
+  credentials: Array<Parameters<typeof computeCredentialHash>[0]>
+): string {
+  const hashes = credentials.map((c) => computeCredentialHash(c));
+  return ethers.solidityPackedKeccak256(["bytes32[]"], [hashes]);
+}
 
 export function bytes32ToBase64Url(hex32: string): string {
   return Buffer.from(ethers.getBytes(hex32)).toString("base64url");
@@ -303,6 +405,10 @@ export async function resolveDidDocument(
       },
     ];
     const authRefs: string[] = [controllerKeyId];
+    const assertionRefs: string[] = [controllerKeyId];
+    const keyAgreementRefs: string[] = [];
+    const capInvocationRefs: string[] = [controllerKeyId];
+    const capDelegationRefs: string[] = [];
 
     for (const pk of passkeys) {
       if (!pk.active) continue;
@@ -319,6 +425,7 @@ export async function resolveDidDocument(
         },
       });
       authRefs.push(vmId);
+      assertionRefs.push(vmId);
     }
 
     const alsoKnownAs = [
@@ -354,25 +461,71 @@ export async function resolveDidDocument(
       });
     }
 
+    // Merge on-chain W3C DID Core extensions from BesuDidVcRegistry (custom keys + services + versionId)
+    let versionIdNum = BigInt(idView.recoveryEpoch);
+    let updatedSec = BigInt(idView.updatedAt);
+    if (client.didVcRegistry) {
+      try {
+        const [customMethods, customServices, didVer] = await Promise.all([
+          client.didVcRegistry.getVerificationMethods(ownerChecksum),
+          client.didVcRegistry.getServiceEndpoints(ownerChecksum),
+          client.didVcRegistry.getDidDocumentVersion(ownerChecksum),
+        ]);
+        for (const m of customMethods) {
+          if (!m.active) continue;
+          const vmId = `${canonicalDid}#key-${String(m.keyId).slice(2, 10).toLowerCase()}`;
+          verificationMethod.push({
+            id: vmId,
+            type: String(m.methodType),
+            controller: canonicalDid,
+            publicKeyMultibase: String(m.publicKeyMultibase),
+          });
+          const rel = Number(m.relationships);
+          if ((rel & 1) !== 0) authRefs.push(vmId);
+          if ((rel & 2) !== 0) assertionRefs.push(vmId);
+          if ((rel & 4) !== 0) keyAgreementRefs.push(vmId);
+          if ((rel & 8) !== 0) capInvocationRefs.push(vmId);
+          if ((rel & 16) !== 0) capDelegationRefs.push(vmId);
+        }
+        for (const s of customServices) {
+          if (!s.active || !s.endpointUri) continue;
+          service.push({
+            id: `${canonicalDid}#svc-${String(s.serviceId).slice(2, 10).toLowerCase()}`,
+            type: String(s.serviceType),
+            serviceEndpoint: String(s.endpointUri),
+          });
+        }
+        versionIdNum += BigInt(didVer[0] ?? 0n);
+        const regUpdated = BigInt(didVer[1] ?? 0n);
+        if (regUpdated > updatedSec) updatedSec = regUpdated;
+      } catch {
+        // Optional extension registry unavailable on legacy manifests
+      }
+    }
+
+    const doc: W3cDidDocument = {
+      "@context": [...W3C_DID_CONTEXTS],
+      id: canonicalDid,
+      controller: canonicalDid,
+      alsoKnownAs,
+      verificationMethod,
+      authentication: authRefs,
+      assertionMethod: assertionRefs,
+      capabilityInvocation: capInvocationRefs,
+      service,
+    };
+    if (keyAgreementRefs.length > 0) doc.keyAgreement = keyAgreementRefs;
+    if (capDelegationRefs.length > 0) doc.capabilityDelegation = capDelegationRefs;
+
     return {
       "@context": "https://w3id.org/did-resolution/v1",
-      didDocument: {
-        "@context": [...W3C_DID_CONTEXTS],
-        id: canonicalDid,
-        controller: canonicalDid,
-        alsoKnownAs,
-        verificationMethod,
-        authentication: authRefs,
-        assertionMethod: authRefs,
-        capabilityInvocation: [controllerKeyId],
-        service,
-      },
+      didDocument: doc,
       didResolutionMetadata: { contentType: "application/did+ld+json" },
       didDocumentMetadata: {
         created: unixToIso(idView.createdAt),
-        updated: unixToIso(idView.updatedAt),
+        updated: unixToIso(updatedSec),
         deactivated: false,
-        versionId: idView.recoveryEpoch.toString(),
+        versionId: versionIdNum.toString(),
         canonicalId: canonicalDid,
       },
     };
@@ -430,10 +583,16 @@ export async function issueOnChainVerifiableCredential(
     subjectAddress: string;
     ttlSeconds?: number;
     credentialId?: string;
+    anchorOnChain?: boolean;
+    schemaHash?: string;
+    statusListId?: string;
+    statusListIndex?: number;
+    serviceBaseUrl?: string;
   }
 ): Promise<OnChainVerifiableCredential> {
   const chainId = client.manifest.network.chainId;
   const registryContract = client.manifest.contracts.OnChainIdentityRegistry;
+  const didVcContract = client.manifest.contracts.BesuDidVcRegistry;
   const issuerAddr = ethers.getAddress(await issuerSigner.getAddress());
   const subjectAddr = ethers.getAddress(params.subjectAddress);
 
@@ -475,13 +634,55 @@ export async function issueOnChainVerifiableCredential(
     validUntil: validUntilSec,
   });
 
+  const validFromIso = unixToIso(validFromSec);
+  const validUntilIso = unixToIso(validUntilSec);
+  const credentialHash = computeCredentialHash({
+    id: vcId,
+    issuer: issuerDid,
+    validFrom: validFromIso,
+    validUntil: validUntilIso,
+    credentialSubject: {
+      id: subjectDid,
+      identityId: subjectIdentityId,
+      handle,
+      roles: roles.toString(),
+    },
+  });
+
+  if (params.anchorOnChain) {
+    if (!client.didVcRegistry) {
+      throw new Error("BesuDidVcRegistry is not configured in deployment manifest");
+    }
+    const listId = params.statusListId ?? ethers.ZeroHash;
+    const listIdx = params.statusListIndex ?? 0;
+    const txOpts = client.manifest.network.zeroGas ? TX_OPTS : {};
+    const tx = await (client.didVcRegistry.connect(issuerSigner) as Contract).anchorCredential(
+      credentialHash,
+      subjectAddr,
+      params.schemaHash ?? DEFAULT_VC_SCHEMA_HASH,
+      validFromSec,
+      validUntilSec,
+      listId,
+      listIdx,
+      txOpts
+    );
+    await tx.wait();
+  }
+
+  const hasStatusList = Boolean(params.statusListId && params.statusListId !== ethers.ZeroHash);
+  const statusListUrl = hasStatusList
+    ? params.serviceBaseUrl
+      ? `${params.serviceBaseUrl}/w3c/status-list/${params.statusListId}`
+      : `evm:${chainId}:${didVcContract ?? registryContract}#status-list-${params.statusListId}`
+    : undefined;
+
   return {
     "@context": [W3C_VC_V2_CONTEXT],
     id: vcId,
     type: ["VerifiableCredential", "OnChainIdentityCredential"],
     issuer: issuerDid,
-    validFrom: unixToIso(validFromSec),
-    validUntil: unixToIso(validUntilSec),
+    validFrom: validFromIso,
+    validUntil: validUntilIso,
     credentialSubject: {
       id: subjectDid,
       identityId: subjectIdentityId,
@@ -489,15 +690,29 @@ export async function issueOnChainVerifiableCredential(
       roles: roles.toString(),
       chainId,
     },
-    credentialStatus: {
-      id: `evm:${chainId}:${registryContract}#${subjectAddr.toLowerCase()}`,
-      type: "OnChainIdentityRegistryStatus2026",
-      chainId,
-      registryContract,
-    },
+    credentialStatus: hasStatusList
+      ? {
+          id: `${statusListUrl}#${params.statusListIndex ?? 0}`,
+          type: "BitstringStatusListEntry",
+          statusPurpose: "revocation",
+          statusListIndex: String(params.statusListIndex ?? 0),
+          statusListCredential: statusListUrl,
+          chainId,
+          registryContract,
+          didVcRegistryContract: didVcContract,
+          credentialHash,
+        }
+      : {
+          id: `evm:${chainId}:${registryContract}#${subjectAddr.toLowerCase()}`,
+          type: "OnChainIdentityRegistryStatus2026",
+          chainId,
+          registryContract,
+          didVcRegistryContract: didVcContract,
+          credentialHash,
+        },
     proof: {
       type: "EthereumEip712Signature2021",
-      created: unixToIso(validFromSec),
+      created: validFromIso,
       proofPurpose: "assertionMethod",
       verificationMethod: `${issuerDid}#controller-key`,
       eip712Domain: domain,
@@ -512,11 +727,24 @@ export async function issueOnChainVerifiableCredential(
  *   2. Temporal validity (`validFrom <= now < validUntil`)
  *   3. EIP-712 cryptographic signature proof against `issuer` DID controller
  *   4. Live on-chain revocation/freeze/rotation check on `OnChainIdentityRegistry` for BOTH issuer & subject
+ *   5. Live `BesuDidVcRegistry` anchor, individual revocation/suspension, Bitstring Status List & Trusted Issuer check
  */
 export async function verifyOnChainVerifiableCredential(
   client: OnChainOAuthClient,
-  vc: Partial<OnChainVerifiableCredential>
-): Promise<{ verified: boolean; issuer?: string; subject?: string; reason?: string }> {
+  vc: Partial<OnChainVerifiableCredential>,
+  options?: {
+    requireAnchored?: boolean;
+    requireTrustedIssuer?: boolean;
+  }
+): Promise<{
+  verified: boolean;
+  issuer?: string;
+  subject?: string;
+  credentialHash?: string;
+  anchored?: boolean;
+  issuerAccredited?: boolean;
+  reason?: string;
+}> {
   if (!vc || typeof vc !== "object") {
     return { verified: false, reason: "invalid_vc_object" };
   }
@@ -584,6 +812,14 @@ export async function verifyOnChainVerifiableCredential(
     return { verified: false, reason: "proof_signer_mismatch" };
   }
 
+  const credentialHash = computeCredentialHash({
+    id: vc.id,
+    issuer: vc.issuer,
+    validFrom: vc.validFrom,
+    validUntil: vc.validUntil,
+    credentialSubject: vc.credentialSubject,
+  });
+
   const [issuerUsable, subjectUsable] = await Promise.all([
     client.identityRegistry.isOwnerUsableForIssuedAt(issuerParsed.parsed.address, BigInt(validFromSec)),
     client.identityRegistry.isOwnerUsableForIssuedAt(subjectParsed.parsed.address, BigInt(validFromSec)),
@@ -595,9 +831,280 @@ export async function verifyOnChainVerifiableCredential(
     return { verified: false, reason: "subject_revoked_or_frozen_on_chain" };
   }
 
+  let anchored = false;
+  let issuerAccredited = false;
+  if (client.didVcRegistry) {
+    const [anchorRes, trusted] = await Promise.all([
+      client.didVcRegistry.verifyCredentialAnchor(credentialHash),
+      client.didVcRegistry.isTrustedIssuer(issuerParsed.parsed.address),
+    ]);
+    anchored = Boolean(anchorRes.anchored);
+    issuerAccredited = Boolean(trusted);
+
+    if (options?.requireTrustedIssuer && !issuerAccredited) {
+      return { verified: false, anchored, issuerAccredited, credentialHash, reason: "issuer_not_accredited" };
+    }
+    if (options?.requireAnchored && !anchored) {
+      return { verified: false, anchored, issuerAccredited, credentialHash, reason: "credential_not_anchored_on_chain" };
+    }
+    if (anchored) {
+      if (ethers.getAddress(anchorRes.issuer) !== issuerParsed.parsed.address) {
+        return { verified: false, anchored, issuerAccredited, credentialHash, reason: "anchor_issuer_mismatch" };
+      }
+      if (ethers.getAddress(anchorRes.subject) !== subjectParsed.parsed.address) {
+        return { verified: false, anchored, issuerAccredited, credentialHash, reason: "anchor_subject_mismatch" };
+      }
+      if (Number(anchorRes.status) === 3 || anchorRes.statusBitSet) {
+        return { verified: false, anchored, issuerAccredited, credentialHash, reason: "credential_revoked_on_chain" };
+      }
+      if (Number(anchorRes.status) === 2) {
+        return { verified: false, anchored, issuerAccredited, credentialHash, reason: "credential_suspended_on_chain" };
+      }
+      if (!anchorRes.valid) {
+        return { verified: false, anchored, issuerAccredited, credentialHash, reason: "credential_anchor_invalid" };
+      }
+    }
+  } else if (options?.requireAnchored || options?.requireTrustedIssuer) {
+    return { verified: false, reason: "did_vc_registry_unavailable" };
+  }
+
   return {
     verified: true,
     issuer: issuerParsed.parsed.canonicalDid,
     subject: subjectParsed.parsed.canonicalDid,
+    credentialHash,
+    anchored,
+    issuerAccredited,
+  };
+}
+
+/**
+ * Creates a W3C Verifiable Presentation v2.0 bound cryptographically to the verifier's
+ * anti-replay `challenge` & `domain` via EIP-712 holder signature.
+ */
+export async function createVerifiablePresentation(
+  client: OnChainOAuthClient,
+  holderSigner: Signer,
+  params: {
+    credentials: OnChainVerifiableCredential[];
+    challenge: string;
+    domain: string;
+    ttlSeconds?: number;
+  }
+): Promise<OnChainVerifiablePresentation> {
+  if (!params.credentials.length) {
+    throw new Error("VerifiablePresentation requires at least 1 VerifiableCredential");
+  }
+  const chainId = client.manifest.network.chainId;
+  const verifyingContract =
+    client.manifest.contracts.BesuDidVcRegistry ?? client.manifest.contracts.OnChainIdentityRegistry;
+  const holderAddr = ethers.getAddress(await holderSigner.getAddress());
+  const holderDid = formatDid(chainId, holderAddr);
+
+  const blk = await client.provider.getBlock("latest");
+  const nowSec = BigInt(blk?.timestamp ?? Math.floor(Date.now() / 1000));
+  const validUntilSec = nowSec + BigInt(params.ttlSeconds ?? 300);
+  const credentialsHash = computePresentationCredentialsHash(params.credentials);
+
+  const eip712Domain = {
+    name: "OnChainVerifiablePresentation" as const,
+    version: "2.0" as const,
+    chainId,
+    verifyingContract,
+  };
+
+  const proofValue = await holderSigner.signTypedData(eip712Domain, W3C_VP_EIP712_TYPES, {
+    holderDid,
+    challenge: params.challenge,
+    domain: params.domain,
+    credentialsHash,
+    validUntil: validUntilSec,
+  });
+
+  return {
+    "@context": [W3C_VC_V2_CONTEXT],
+    type: ["VerifiablePresentation"],
+    holder: holderDid,
+    verifiableCredential: params.credentials,
+    proof: {
+      type: "EthereumEip712Signature2021",
+      created: unixToIso(nowSec),
+      proofPurpose: "authentication",
+      verificationMethod: `${holderDid}#controller-key`,
+      challenge: params.challenge,
+      domain: params.domain,
+      validUntil: unixToIso(validUntilSec),
+      eip712Domain,
+      proofValue,
+    },
+  };
+}
+
+/**
+ * Verifies a W3C Verifiable Presentation v2.0 end-to-end:
+ *   - VP JSON-LD context, type, holder DID, anti-replay `challenge` & `domain`, temporal validity
+ *   - Holder EIP-712 signature over all embedded credential hashes
+ *   - Live on-chain holder identity usability (`OnChainIdentityRegistry`)
+ *   - Full verification of every embedded W3C VC (including Besu anchor, Bitstring Status List & holder binding)
+ */
+export async function verifyVerifiablePresentation(
+  client: OnChainOAuthClient,
+  vp: Partial<OnChainVerifiablePresentation>,
+  options?: {
+    expectedChallenge?: string;
+    expectedDomain?: string;
+    requireHolderBinding?: boolean;
+    requireAnchored?: boolean;
+    requireTrustedIssuer?: boolean;
+  }
+): Promise<{
+  verified: boolean;
+  holder?: string;
+  credentialsVerified?: number;
+  reason?: string;
+}> {
+  if (!vp || typeof vp !== "object") {
+    return { verified: false, reason: "invalid_vp_object" };
+  }
+  if (!Array.isArray(vp["@context"]) || !vp["@context"].includes(W3C_VC_V2_CONTEXT)) {
+    return { verified: false, reason: "missing_w3c_vc_v2_context" };
+  }
+  if (!Array.isArray(vp.type) || !vp.type.includes("VerifiablePresentation")) {
+    return { verified: false, reason: "missing_verifiable_presentation_type" };
+  }
+  if (!vp.holder || !Array.isArray(vp.verifiableCredential) || vp.verifiableCredential.length === 0 || !vp.proof) {
+    return { verified: false, reason: "missing_required_vp_properties" };
+  }
+  if (options?.expectedChallenge && vp.proof.challenge !== options.expectedChallenge) {
+    return { verified: false, reason: "vp_challenge_mismatch" };
+  }
+  if (options?.expectedDomain && vp.proof.domain !== options.expectedDomain) {
+    return { verified: false, reason: "vp_domain_mismatch" };
+  }
+
+  const chainId = client.manifest.network.chainId;
+  const holderParsed = parseBesuDid(vp.holder, chainId);
+  if (holderParsed.parsed?.kind !== "address") {
+    return { verified: false, reason: "invalid_holder_did" };
+  }
+
+  const validUntilSec = isoToUnix(vp.proof.validUntil);
+  if (validUntilSec === null) {
+    return { verified: false, reason: "invalid_vp_valid_until" };
+  }
+  const blk = await client.provider.getBlock("latest");
+  const nowSec = blk?.timestamp ?? Math.floor(Date.now() / 1000);
+  if (nowSec >= validUntilSec) {
+    return { verified: false, reason: "vp_expired" };
+  }
+
+  const verifyingContract =
+    client.manifest.contracts.BesuDidVcRegistry ?? client.manifest.contracts.OnChainIdentityRegistry;
+  let recovered: string;
+  try {
+    const credentialsHash = computePresentationCredentialsHash(vp.verifiableCredential);
+    recovered = ethers.verifyTypedData(
+      {
+        name: "OnChainVerifiablePresentation",
+        version: "2.0",
+        chainId,
+        verifyingContract,
+      },
+      W3C_VP_EIP712_TYPES,
+      {
+        holderDid: vp.holder,
+        challenge: vp.proof.challenge,
+        domain: vp.proof.domain,
+        credentialsHash,
+        validUntil: BigInt(validUntilSec),
+      },
+      vp.proof.proofValue
+    );
+  } catch {
+    return { verified: false, reason: "invalid_vp_eip712_signature" };
+  }
+  if (ethers.getAddress(recovered) !== holderParsed.parsed.address) {
+    return { verified: false, reason: "vp_holder_signature_mismatch" };
+  }
+
+  const holderUsable = await client.identityRegistry.isOwnerUsableForIssuedAt(
+    holderParsed.parsed.address,
+    BigInt(nowSec)
+  );
+  if (!holderUsable) {
+    return { verified: false, reason: "vp_holder_frozen_or_deactivated" };
+  }
+
+  const enforceBinding = options?.requireHolderBinding !== false;
+  for (const vc of vp.verifiableCredential) {
+    const vcRes = await verifyOnChainVerifiableCredential(client, vc, {
+      requireAnchored: options?.requireAnchored,
+      requireTrustedIssuer: options?.requireTrustedIssuer,
+    });
+    if (!vcRes.verified) {
+      return { verified: false, reason: `embedded_vc_failed:${vcRes.reason}` };
+    }
+    if (enforceBinding && vcRes.subject !== holderParsed.parsed.canonicalDid) {
+      return { verified: false, reason: "vp_holder_subject_mismatch" };
+    }
+  }
+
+  return {
+    verified: true,
+    holder: holderParsed.parsed.canonicalDid,
+    credentialsVerified: vp.verifiableCredential.length,
+  };
+}
+
+/**
+ * Synthesizes a live W3C Bitstring Status List v1.0 (`BitstringStatusListCredential`)
+ * directly from Hyperledger Besu `BesuDidVcRegistry` packed 256-bit words (GZIP + multibase `u` base64url).
+ */
+export async function buildBitstringStatusListCredential(
+  client: OnChainOAuthClient,
+  listId: string,
+  serviceBaseUrl?: string
+): Promise<BitstringStatusListCredential> {
+  if (!client.didVcRegistry) {
+    throw new Error("BesuDidVcRegistry is not configured in deployment manifest");
+  }
+  const chainId = client.manifest.network.chainId;
+  const listView = await client.didVcRegistry.getStatusList(listId);
+  const totalBits = Number(listView.size);
+  const totalWords = totalBits / 256;
+  const words: bigint[] = Array.from(await client.didVcRegistry.getStatusListWords(listId, 0, totalWords));
+
+  // W3C Bitstring Status List v1.0 §3.2: big-endian bit order within each byte, GZIP compressed, multibase 'u' base64url
+  const rawBytes = Buffer.alloc(totalBits / 8);
+  for (let w = 0; w < words.length; w++) {
+    const word = BigInt(words[w]);
+    if (word === 0n) continue;
+    for (let b = 0; b < 256; b++) {
+      if (((word >> BigInt(b)) & 1n) === 1n) {
+        const bitIndex = w * 256 + b;
+        rawBytes[bitIndex >> 3] |= 0x80 >> (bitIndex & 7);
+      }
+    }
+  }
+  const encodedList = "u" + zlib.gzipSync(rawBytes).toString("base64url");
+  const issuerDid = formatDid(chainId, ethers.getAddress(listView.issuer));
+  const idUrl = serviceBaseUrl
+    ? `${serviceBaseUrl}/w3c/status-list/${listId}`
+    : `evm:${chainId}:${client.manifest.contracts.BesuDidVcRegistry}#status-list-${listId}`;
+
+  return {
+    "@context": [W3C_VC_V2_CONTEXT],
+    id: idUrl,
+    type: ["VerifiableCredential", "BitstringStatusListCredential"],
+    issuer: issuerDid,
+    validFrom: unixToIso(listView.updatedAt || listView.createdAt),
+    credentialSubject: {
+      id: `${idUrl}#list`,
+      type: "BitstringStatusList",
+      statusPurpose: Number(listView.purpose) === 1 ? "suspension" : "revocation",
+      encodedList,
+      statusSize: 1,
+      bitstringLength: totalBits,
+    },
   };
 }

@@ -1,0 +1,120 @@
+{{- if .Values.rustMonitor.enabled }}
+{{- $full := include "blockchain-oauth.fullname" . -}}
+{{- $ns := .Release.Namespace -}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $full }}-rust-monitor
+  namespace: {{ $ns }}
+  labels:
+    {{- include "blockchain-oauth.labels" . | nindent 4 }}
+    app.kubernetes.io/component: rust-monitor
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: rust-monitor
+  ports:
+    - name: metrics
+      port: {{ .Values.rustMonitor.port }}
+      targetPort: {{ .Values.rustMonitor.port }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $full }}-rust-monitor
+  namespace: {{ $ns }}
+  labels:
+    {{- include "blockchain-oauth.labels" . | nindent 4 }}
+    app.kubernetes.io/component: rust-monitor
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"
+spec:
+  replicas: {{ .Values.rustMonitor.replicas }}
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: rust-monitor
+  template:
+    metadata:
+      labels:
+        {{- include "blockchain-oauth.labels" . | nindent 8 }}
+        app.kubernetes.io/component: rust-monitor
+    spec:
+      serviceAccountName: {{ $full }}-rust-monitor
+      automountServiceAccountToken: false
+      {{- with .Values.global.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.global.podSecurityContext | nindent 8 }}
+      containers:
+        - name: rust-security-monitor
+          image: "{{ .Values.rustMonitor.image.repository }}:{{ .Values.rustMonitor.image.tag }}"
+          imagePullPolicy: {{ .Values.rustMonitor.image.pullPolicy }}
+          command: ["/usr/local/bin/rust-security-monitor"]
+          securityContext:
+            {{- toYaml .Values.global.containerSecurityContext | nindent 12 }}
+          env:
+            - name: MONITOR_HOST
+              value: "0.0.0.0"
+            - name: MONITOR_PORT
+              value: {{ .Values.rustMonitor.port | quote }}
+            - name: MONITOR_POLL_MS
+              value: {{ .Values.rustMonitor.pollMs | quote }}
+            - name: MANIFEST_PATH
+              value: "/app/deployments/besu-qbft.json"
+            - name: AUDIT_LOG_PATH
+              value: "/tmp/audit/rust-security-alerts.ndjson"
+            - name: BESU_RPC_URLS
+              value: {{ include "blockchain-oauth.besuRpcUrls" . | quote }}
+            {{- if .Values.rustMonitor.webhookExistingSecret }}
+            - name: ALERT_WEBHOOK_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.rustMonitor.webhookExistingSecret }}
+                  key: ALERT_WEBHOOK_URL
+                  optional: true
+            - name: ALERT_WEBHOOK_BEARER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.rustMonitor.webhookExistingSecret }}
+                  key: ALERT_WEBHOOK_BEARER_TOKEN
+                  optional: true
+            {{- end }}
+          ports:
+            - name: metrics
+              containerPort: {{ .Values.rustMonitor.port }}
+          readinessProbe:
+            httpGet:
+              path: /metrics
+              port: {{ .Values.rustMonitor.port }}
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /metrics
+              port: {{ .Values.rustMonitor.port }}
+            initialDelaySeconds: 15
+            periodSeconds: 15
+          resources:
+            {{- toYaml .Values.rustMonitor.resources | nindent 12 }}
+          volumeMounts:
+            - name: deployments
+              mountPath: /app/deployments
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: deployments
+          configMap:
+            name: {{ .Values.networkConfig.deploymentsConfigMap }}
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+{{- end }}

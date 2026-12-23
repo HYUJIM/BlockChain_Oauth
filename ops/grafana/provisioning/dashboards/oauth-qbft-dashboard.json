@@ -1,71 +1,115 @@
 {
-  "title": "On-Chain OAuth 2.0 & Hyperledger Besu QBFT Operations",
+  "title": "On-Chain OAuth 2.0, W3C DID/VC & Hyperledger Besu QBFT Operations",
   "uid": "oauth2-besu-qbft",
   "schemaVersion": 39,
-  "version": 1,
+  "version": 2,
   "refresh": "5s",
+  "tags": ["besu", "qbft", "oauth2", "oidc", "w3c-did-vc", "rust"],
   "panels": [
     {
       "id": 1,
       "type": "stat",
       "title": "QBFT Finalized Block Height",
-      "gridPos": { "h": 5, "w": 6, "x": 0, "y": 0 },
+      "gridPos": { "h": 4, "w": 4, "x": 0, "y": 0 },
       "targets": [{ "expr": "max(ethereum_blockchain_height)", "legendFormat": "Block" }]
     },
     {
       "id": 2,
       "type": "stat",
-      "title": "Active Besu P2P Peers (Min)",
-      "gridPos": { "h": 5, "w": 6, "x": 6, "y": 0 },
-      "targets": [{ "expr": "min(besu_peers_connected_total)", "legendFormat": "Peers" }]
+      "title": "Active QBFT Validators",
+      "gridPos": { "h": 4, "w": 4, "x": 4, "y": 0 },
+      "targets": [{ "expr": "count(up{job=\"besu-qbft-validators\"} == 1)", "legendFormat": "Validators" }]
     },
     {
       "id": 3,
       "type": "stat",
-      "title": "OAuth Server Paused (0=OK, 1=PAUSED)",
-      "gridPos": { "h": 5, "w": 6, "x": 12, "y": 0 },
-      "targets": [{ "expr": "oauth_server_paused", "legendFormat": "Paused" }]
+      "title": "Active Besu P2P Peers (Min)",
+      "gridPos": { "h": 4, "w": 4, "x": 8, "y": 0 },
+      "targets": [{ "expr": "min(besu_peers_connected_total)", "legendFormat": "Peers" }]
     },
     {
       "id": 4,
       "type": "stat",
-      "title": "RFC 9700 Refresh Token Breaches",
-      "gridPos": { "h": 5, "w": 6, "x": 18, "y": 0 },
-      "targets": [{ "expr": "oauth_refresh_breaches_total", "legendFormat": "Breaches" }]
+      "title": "OAuth Server Paused (0=OK)",
+      "gridPos": { "h": 4, "w": 4, "x": 12, "y": 0 },
+      "targets": [{ "expr": "max(oauth_server_paused)", "legendFormat": "Paused" }]
     },
     {
       "id": 5,
-      "type": "timeseries",
-      "title": "Besu QBFT Block Height by Validator",
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 5 },
-      "targets": [{ "expr": "ethereum_blockchain_height", "legendFormat": "{{instance}}" }]
+      "type": "stat",
+      "title": "RFC 9700 Refresh Breaches",
+      "gridPos": { "h": 4, "w": 4, "x": 16, "y": 0 },
+      "targets": [{ "expr": "max(oauth_refresh_breaches_total)", "legendFormat": "Breaches" }]
     },
     {
       "id": 6,
-      "type": "timeseries",
-      "title": "OAuth Tokens Issued vs Revoked vs Pruned (GC)",
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 5 },
-      "targets": [
-        { "expr": "oauth_tokens_issued_total", "legendFormat": "Issued" },
-        { "expr": "oauth_tokens_revoked_total", "legendFormat": "Revoked" },
-        { "expr": "oauth_pruned_records_total", "legendFormat": "Pruned (GC)" }
-      ]
+      "type": "stat",
+      "title": "Account Freeze Alerts",
+      "gridPos": { "h": 4, "w": 4, "x": 20, "y": 0 },
+      "targets": [{ "expr": "max(oauth_auth_frozen_alerts_total)", "legendFormat": "Freezes" }]
     },
     {
       "id": 7,
       "type": "timeseries",
-      "title": "Besu JVM Heap Usage (Bytes)",
-      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 13 },
-      "targets": [{ "expr": "jvm_memory_used_bytes{area=\"heap\"}", "legendFormat": "{{instance}}" }]
+      "title": "Besu QBFT Block Height by Validator",
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 4 },
+      "targets": [{ "expr": "ethereum_blockchain_height", "legendFormat": "{{instance}}" }]
     },
     {
       "id": 8,
       "type": "timeseries",
-      "title": "Governance Actions & Security Alerts",
-      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 13 },
+      "title": "OAuth Tokens & On-Chain Login Activity",
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 4 },
       "targets": [
-        { "expr": "oauth_governance_events_total", "legendFormat": "Governance" },
-        { "expr": "oauth_security_alerts_total", "legendFormat": "Security Alerts" }
+        { "expr": "oauth_tokens_issued_total", "legendFormat": "OAuth Tokens Issued" },
+        { "expr": "oauth_tokens_revoked_total", "legendFormat": "OAuth Tokens Revoked" },
+        { "expr": "oauth_auth_logins_total", "legendFormat": "On-Chain Logins" },
+        { "expr": "oauth_auth_recoveries_total", "legendFormat": "Social Recoveries" }
+      ]
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "W3C DID / VC / VP On-Chain & Edge Telemetry",
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 11 },
+      "targets": [
+        { "expr": "rust_adapter_did_resolutions_total", "legendFormat": "DID Core v1.0 Resolutions" },
+        { "expr": "rust_adapter_vc_verifications_total", "legendFormat": "VCDM v2.0 Verifications" },
+        { "expr": "rust_adapter_vp_verifications_total", "legendFormat": "VP v2.0 Verifications" },
+        { "expr": "oauth_vc_anchored_total", "legendFormat": "Besu VC Anchored" },
+        { "expr": "oauth_vc_revoked_total", "legendFormat": "Besu VC Revoked" }
+      ]
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "Rust Edge Zero-Copy Cache, Singleflight & Direct PoP",
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 11 },
+      "targets": [
+        { "expr": "rate(rust_adapter_requests_total[1m])", "legendFormat": "Total RPS" },
+        { "expr": "rate(rust_adapter_cache_hits_total[1m])", "legendFormat": "Zero-Copy Cache Hits/s" },
+        { "expr": "rate(rust_adapter_singleflight_coalesced_total[1m])", "legendFormat": "Singleflight Coalesced/s" },
+        { "expr": "rate(rust_adapter_pop_direct_total[1m])", "legendFormat": "Uncached PoP Direct/s" },
+        { "expr": "rate(rust_adapter_ws_heads_total[1m])", "legendFormat": "WS newHeads/s" }
+      ]
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "Besu JVM Heap Usage (Bytes)",
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 18 },
+      "targets": [{ "expr": "jvm_memory_used_bytes{area=\"heap\"}", "legendFormat": "{{instance}}" }]
+    },
+    {
+      "id": 12,
+      "type": "timeseries",
+      "title": "Governance, Trusted Issuer & Security Alerts",
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 18 },
+      "targets": [
+        { "expr": "oauth_governance_events_total", "legendFormat": "Governance/UUPS Events" },
+        { "expr": "oauth_trusted_issuer_updates_total", "legendFormat": "Trusted Issuer Updates" },
+        { "expr": "oauth_security_alerts_total", "legendFormat": "Total Security Alerts" },
+        { "expr": "oauth_alert_webhooks_dispatched_total", "legendFormat": "Webhooks Dispatched" }
       ]
     }
   ]

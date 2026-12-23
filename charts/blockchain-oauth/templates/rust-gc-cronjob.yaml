@@ -1,0 +1,64 @@
+{{- if .Values.rustGc.enabled }}
+{{- $full := include "blockchain-oauth.fullname" . -}}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ $full }}-rust-gc
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "blockchain-oauth.labels" . | nindent 4 }}
+    app.kubernetes.io/component: rust-gc
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"
+spec:
+  schedule: {{ .Values.rustGc.schedule | quote }}
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: 180
+      template:
+        metadata:
+          labels:
+            {{- include "blockchain-oauth.labels" . | nindent 12 }}
+            app.kubernetes.io/component: rust-gc
+        spec:
+          serviceAccountName: {{ $full }}-rust-gc
+          automountServiceAccountToken: false
+          restartPolicy: OnFailure
+          {{- with .Values.global.imagePullSecrets }}
+          imagePullSecrets:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          securityContext:
+            {{- toYaml .Values.global.podSecurityContext | nindent 12 }}
+          containers:
+            - name: rust-storage-gc
+              image: "{{ .Values.rustGc.image.repository }}:{{ .Values.rustGc.image.tag }}"
+              imagePullPolicy: {{ .Values.rustGc.image.pullPolicy }}
+              command: ["/usr/local/bin/rust-storage-gc", "--once"]
+              securityContext:
+                {{- toYaml .Values.global.containerSecurityContext | nindent 16 }}
+              env:
+                - name: MANIFEST_PATH
+                  value: "/app/deployments/besu-qbft.json"
+                - name: BESU_RPC_URLS
+                  value: {{ include "blockchain-oauth.besuRpcUrls" . | quote }}
+              resources:
+                {{- toYaml .Values.rustGc.resources | nindent 16 }}
+              volumeMounts:
+                - name: deployments
+                  mountPath: /app/deployments
+                  readOnly: true
+                - name: tmp
+                  mountPath: /tmp
+          volumes:
+            - name: deployments
+              configMap:
+                name: {{ .Values.networkConfig.deploymentsConfigMap }}
+            - name: tmp
+              emptyDir:
+                sizeLimit: 16Mi
+{{- end }}

@@ -33,6 +33,9 @@ struct MonitorMetrics {
     auth_logins: AtomicU64,
     auth_recoveries: AtomicU64,
     auth_frozen: AtomicU64,
+    vc_anchored: AtomicU64,
+    vc_revoked: AtomicU64,
+    trusted_issuer_updates: AtomicU64,
     alerts_emitted: AtomicU64,
     webhooks_dispatched: AtomicU64,
 }
@@ -51,6 +54,9 @@ impl MonitorMetrics {
             auth_logins: AtomicU64::new(0),
             auth_recoveries: AtomicU64::new(0),
             auth_frozen: AtomicU64::new(0),
+            vc_anchored: AtomicU64::new(0),
+            vc_revoked: AtomicU64::new(0),
+            trusted_issuer_updates: AtomicU64::new(0),
             alerts_emitted: AtomicU64::new(0),
             webhooks_dispatched: AtomicU64::new(0),
         }
@@ -91,6 +97,15 @@ impl MonitorMetrics {
              # HELP oauth_auth_frozen_alerts_total Total account freeze events\n\
              # TYPE oauth_auth_frozen_alerts_total counter\n\
              oauth_auth_frozen_alerts_total {}\n\
+             # HELP oauth_vc_anchored_total Total W3C Verifiable Credentials anchored on Besu\n\
+             # TYPE oauth_vc_anchored_total counter\n\
+             oauth_vc_anchored_total {}\n\
+             # HELP oauth_vc_revoked_total Total W3C Verifiable Credentials revoked on Besu\n\
+             # TYPE oauth_vc_revoked_total counter\n\
+             oauth_vc_revoked_total {}\n\
+             # HELP oauth_trusted_issuer_updates_total Total W3C Trusted Issuer accreditation updates\n\
+             # TYPE oauth_trusted_issuer_updates_total counter\n\
+             oauth_trusted_issuer_updates_total {}\n\
              # HELP oauth_security_alerts_total Total security alerts emitted\n\
              # TYPE oauth_security_alerts_total counter\n\
              oauth_security_alerts_total {}\n\
@@ -108,6 +123,9 @@ impl MonitorMetrics {
             self.auth_logins.load(Ordering::Relaxed),
             self.auth_recoveries.load(Ordering::Relaxed),
             self.auth_frozen.load(Ordering::Relaxed),
+            self.vc_anchored.load(Ordering::Relaxed),
+            self.vc_revoked.load(Ordering::Relaxed),
+            self.trusted_issuer_updates.load(Ordering::Relaxed),
             self.alerts_emitted.load(Ordering::Relaxed),
             self.webhooks_dispatched.load(Ordering::Relaxed),
         )
@@ -134,9 +152,12 @@ fn append_ndjson(log_path: &PathBuf, line: &str) {
     }
 }
 
-/// AUDIT-SEC-5: Prevent accidental SSRF to cloud metadata (e.g. 169.254.169.254) or non-HTTPS internal hosts.
+/// AUDIT-SEC-5: Prevent SSRF to cloud metadata (169.254.169.254, metadata.google.internal) or non-HTTPS hosts.
 fn validate_webhook_url(url: &str) -> Result<(), String> {
     let lower = url.to_ascii_lowercase();
+    if lower.contains("169.254.") || lower.contains("metadata.google.internal") || lower.contains("[::1]") {
+        return Err(format!("ALERT_WEBHOOK_URL targets forbidden metadata/link-local host: '{url}'"));
+    }
     if lower.starts_with("https://")
         || lower.starts_with("http://127.0.0.1")
         || lower.starts_with("http://localhost")
@@ -212,7 +233,7 @@ async fn main() {
         .build()
         .expect("Failed to init webhook HTTP client");
 
-    let watched_addresses = vec![
+    let mut watched_addresses = vec![
         manifest.contracts.OAuthTokenManager.clone(),
         manifest.contracts.OAuthAuthorizationServer.clone(),
         manifest.contracts.OAuthClientRegistry.clone(),
@@ -221,6 +242,9 @@ async fn main() {
         manifest.governance.OAuthMultisig.clone(),
         manifest.governance.OAuthTimelock.clone(),
     ];
+    if let Some(ref did_vc) = manifest.contracts.BesuDidVcRegistry {
+        watched_addresses.push(did_vc.clone());
+    }
 
     let mut sig_map: HashMap<String, (&'static str, &'static str)> = HashMap::new();
     sig_map.insert(topic0("TokenIssued(bytes32,bytes32,bytes32,address,address,uint8,uint64)"), ("TokenIssued", "INFO"));
@@ -240,6 +264,10 @@ async fn main() {
     sig_map.insert(topic0("PasskeyAdded(bytes32,bytes32,bytes32,string)"), ("PasskeyAdded", "HIGH"));
     sig_map.insert(topic0("PasskeyRevoked(bytes32,bytes32)"), ("PasskeyRevoked", "HIGH"));
     sig_map.insert(topic0("AccountDeactivated(bytes32,address)"), ("AccountDeactivated", "HIGH"));
+    sig_map.insert(topic0("CredentialAnchored(bytes32,address,address,bytes32,uint64,uint64,bytes32,uint32)"), ("CredentialAnchored", "INFO"));
+    sig_map.insert(topic0("CredentialRevoked(bytes32,address,address,bytes32)"), ("CredentialRevoked", "HIGH"));
+    sig_map.insert(topic0("TrustedIssuerUpdated(address,bool,string,address)"), ("TrustedIssuerUpdated", "CRITICAL"));
+    sig_map.insert(topic0("VerificationMethodRevoked(address,bytes32,address)"), ("VerificationMethodRevoked", "HIGH"));
 
     let log_path = std::env::var("AUDIT_LOG_PATH")
         .map(PathBuf::from)
@@ -303,6 +331,9 @@ async fn main() {
                         metrics.auth_recoveries.fetch_add(1, Ordering::Relaxed);
                     }
                     "AccountFrozen" => { metrics.auth_frozen.fetch_add(1, Ordering::Relaxed); }
+                    "CredentialAnchored" => { metrics.vc_anchored.fetch_add(1, Ordering::Relaxed); }
+                    "CredentialRevoked" => { metrics.vc_revoked.fetch_add(1, Ordering::Relaxed); }
+                    "TrustedIssuerUpdated" => { metrics.trusted_issuer_updates.fetch_add(1, Ordering::Relaxed); }
                     _ => {}
                 }
 

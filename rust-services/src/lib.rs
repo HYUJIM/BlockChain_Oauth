@@ -144,6 +144,63 @@ sol! {
         bool active;
     }
 
+    struct VerificationMethodView {
+        bytes32 keyId;
+        string methodType;
+        string publicKeyMultibase;
+        uint8 relationships;
+        uint64 createdAt;
+        uint64 revokedAt;
+        bool active;
+    }
+
+    struct ServiceEndpointView {
+        bytes32 serviceId;
+        string serviceType;
+        string endpointUri;
+        uint64 updatedAt;
+        bool active;
+    }
+
+    struct StatusListView {
+        bytes32 listId;
+        address issuer;
+        uint8 purpose;
+        uint32 size;
+        uint64 createdAt;
+        uint64 updatedAt;
+        bool active;
+    }
+
+    struct CredentialVerificationView {
+        bool anchored;
+        bool valid;
+        uint8 status;
+        address issuer;
+        address subject;
+        bytes32 schemaHash;
+        uint64 validFrom;
+        uint64 validUntil;
+        bool issuerAccredited;
+        bool issuerUsable;
+        bool subjectUsable;
+        bool statusBitSet;
+    }
+
+    interface IBesuDidVcRegistryView {
+        function getVerificationMethods(address controller) external view returns (VerificationMethodView[] memory);
+        function getServiceEndpoints(address controller) external view returns (ServiceEndpointView[] memory);
+        function getDidDocumentVersion(address controller) external view returns (uint64 versionId, uint64 updatedAt);
+        function isTrustedIssuer(address issuer) external view returns (bool);
+        function getStatusList(bytes32 listId) external view returns (StatusListView memory);
+        function getStatusListWords(
+            bytes32 listId,
+            uint32 startWord,
+            uint32 wordCount
+        ) external view returns (uint256[] memory);
+        function verifyCredentialAnchor(bytes32 credentialHash) external view returns (CredentialVerificationView memory);
+    }
+
     interface IOnChainIdentityRegistryView {
         function getIdentity(bytes32 identityId) external view returns (IdentityView memory);
         function getIdentityIdByOwner(address owner) external view returns (bytes32);
@@ -245,6 +302,8 @@ pub struct ContractsManifest {
     pub SampleResourceVault: String,
     pub OnChainIdentityRegistry: String,
     pub OnChainSessionManager: String,
+    #[serde(default)]
+    pub BesuDidVcRegistry: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

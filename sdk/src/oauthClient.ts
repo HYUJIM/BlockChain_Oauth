@@ -44,6 +44,7 @@ export interface DeploymentManifest {
     SampleResourceVault: string;
     OnChainIdentityRegistry: string;
     OnChainSessionManager: string;
+    BesuDidVcRegistry?: string;
   };
   implementations: {
     OAuthScopeRegistry: string;
@@ -52,6 +53,7 @@ export interface DeploymentManifest {
     OAuthAuthorizationServer: string;
     OnChainIdentityRegistry: string;
     OnChainSessionManager: string;
+    BesuDidVcRegistry?: string;
   };
   abis: {
     OAuthMultisig: ethers.InterfaceAbi;
@@ -63,6 +65,7 @@ export interface DeploymentManifest {
     SampleResourceVault: ethers.InterfaceAbi;
     OnChainIdentityRegistry: ethers.InterfaceAbi;
     OnChainSessionManager: ethers.InterfaceAbi;
+    BesuDidVcRegistry?: ethers.InterfaceAbi;
   };
   scopes: Record<string, { name: string; scopeId: string; description: string }>;
   clients: {
@@ -197,6 +200,7 @@ export class OnChainOAuthClient {
   public readonly resourceVault: Contract;
   public readonly identityRegistry: Contract;
   public readonly sessionManager: Contract;
+  public readonly didVcRegistry?: Contract;
 
   constructor(manifest?: DeploymentManifest, rpcUrlOverride?: string) {
     this.manifest = manifest ?? loadDeploymentManifest();
@@ -252,6 +256,13 @@ export class OnChainOAuthClient {
       this.manifest.abis.OnChainSessionManager,
       this.provider
     );
+    if (this.manifest.contracts.BesuDidVcRegistry && this.manifest.abis.BesuDidVcRegistry) {
+      this.didVcRegistry = new Contract(
+        this.manifest.contracts.BesuDidVcRegistry,
+        this.manifest.abis.BesuDidVcRegistry,
+        this.provider
+      );
+    }
   }
 
   wallet(privateKey: string): Wallet {

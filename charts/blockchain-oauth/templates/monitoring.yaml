@@ -1,0 +1,175 @@
+{{- $full := include "blockchain-oauth.fullname" . -}}
+{{- $ns := .Release.Namespace -}}
+{{- if .Values.monitoring.serviceMonitor.enabled }}
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ $full }}-besu-validators
+  namespace: {{ $ns }}
+  labels:
+    {{- include "blockchain-oauth.labels" . | nindent 4 }}
+    {{- with .Values.monitoring.serviceMonitor.additionalLabels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "3"
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: besu-validator
+  endpoints:
+    - port: metrics
+      path: /metrics
+      interval: {{ .Values.monitoring.serviceMonitor.interval }}
+      scrapeTimeout: {{ .Values.monitoring.serviceMonitor.scrapeTimeout }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ $full }}-rust-edge
+  namespace: {{ $ns }}
+  labels:
+    {{- include "blockchain-oauth.labels" . | nindent 4 }}
+    {{- with .Values.monitoring.serviceMonitor.additionalLabels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "3"
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+    matchExpressions:
+      - key: app.kubernetes.io/component
+        operator: In
+        values:
+          - rust-adapter
+          - rust-monitor
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: {{ .Values.monitoring.serviceMonitor.interval }}
+      scrapeTimeout: {{ .Values.monitoring.serviceMonitor.scrapeTimeout }}
+    - port: metrics
+      path: /metrics
+      interval: {{ .Values.monitoring.serviceMonitor.interval }}
+      scrapeTimeout: {{ .Values.monitoring.serviceMonitor.scrapeTimeout }}
+{{- end }}
+{{- if .Values.monitoring.prometheusRule.enabled }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ $full }}-alerts
+  namespace: {{ $ns }}
+  labels:
+    {{- include "blockchain-oauth.labels" . | nindent 4 }}
+    {{- with .Values.monitoring.prometheusRule.additionalLabels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "3"
+spec:
+  groups:
+    - name: besu_qbft_consensus
+      interval: 15s
+      rules:
+        - alert: BesuQbftQuorumAtRisk
+          expr: count(up{job=~".*besu.*"} == 1) < 3
+          for: 15s
+          labels:
+            severity: critical
+            component: besu-qbft
+          annotations:
+            summary: "CRITICAL: Besu QBFT quorum lost (< 3/4 validators)"
+            description: "Block finality halted until >= 3/4 validators recover."
+        - alert: BesuBlockProductionStalled
+          expr: max(increase(ethereum_blockchain_height[30s])) == 0
+          for: 30s
+          labels:
+            severity: critical
+            component: besu-qbft
+          annotations:
+            summary: "Besu QBFT block production stalled > 30s"
+        - alert: BesuHighJvmHeapUsage
+          expr: (jvm_memory_used_bytes{area="heap"} / jvm_memory_max_bytes{area="heap"}) > 0.85
+          for: 3m
+          labels:
+            severity: warning
+            component: besu-qbft
+          annotations:
+            summary: "Besu JVM heap usage > 85%"
+    - name: oauth_oidc_w3c_security
+      interval: 10s
+      rules:
+        - alert: OAuthAuthorizationServerPaused
+          expr: oauth_server_paused == 1
+          for: 0s
+          labels:
+            severity: critical
+            component: oauth-security
+          annotations:
+            summary: "EMERGENCY: OAuthAuthorizationServer is PAUSED"
+        - alert: RefreshTokenReuseBreachDetected
+          expr: increase(oauth_refresh_breaches_total[5m]) > 0
+          for: 0s
+          labels:
+            severity: critical
+            component: oauth-security
+          annotations:
+            summary: "RFC 9700 Refresh Token Reuse Breach detected on-chain"
+        - alert: GovernanceUpgradeOrMultisigAction
+          expr: increase(oauth_governance_events_total[5m]) > 0
+          for: 0s
+          labels:
+            severity: critical
+            component: governance
+          annotations:
+            summary: "UUPS Proxy Upgrade / Multisig / Timelock governance action observed"
+        - alert: TrustedIssuerAccreditationChanged
+          expr: increase(oauth_trusted_issuer_updates_total[5m]) > 0
+          for: 0s
+          labels:
+            severity: critical
+            component: w3c-did-vc
+          annotations:
+            summary: "W3C Trusted Issuer accreditation updated on BesuDidVcRegistry"
+        - alert: RustAdapterWsNewHeadsStalled
+          expr: increase(rust_adapter_ws_heads_total[1m]) == 0 and on() (max(increase(ethereum_blockchain_height[1m])) > 0)
+          for: 1m
+          labels:
+            severity: warning
+            component: rust-edge
+          annotations:
+            summary: "Rust adapter WebSocket eth_subscribe(newHeads) stalled"
+{{- end }}
+{{- if .Values.monitoring.grafanaDashboard.enabled }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $full }}-grafana-dashboard
+  namespace: {{ $ns }}
+  labels:
+    {{- include "blockchain-oauth.labels" . | nindent 4 }}
+    {{ .Values.monitoring.grafanaDashboard.sidecarLabel }}: {{ .Values.monitoring.grafanaDashboard.sidecarLabelValue | quote }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "3"
+data:
+  blockchain-oauth-qbft-w3c.json: |
+    {
+      "title": "On-Chain OAuth 2.0, W3C DID/VC & Hyperledger Besu QBFT (K8s)",
+      "uid": "oauth2-besu-qbft-k8s",
+      "schemaVersion": 39,
+      "refresh": "5s",
+      "panels": [
+        { "id": 1, "type": "stat", "title": "QBFT Block Height", "gridPos": { "h": 4, "w": 6, "x": 0, "y": 0 }, "targets": [{ "expr": "max(ethereum_blockchain_height)" }] },
+        { "id": 2, "type": "stat", "title": "OAuth Server Paused", "gridPos": { "h": 4, "w": 6, "x": 6, "y": 0 }, "targets": [{ "expr": "max(oauth_server_paused)" }] },
+        { "id": 3, "type": "stat", "title": "RFC 9700 Refresh Breaches", "gridPos": { "h": 4, "w": 6, "x": 12, "y": 0 }, "targets": [{ "expr": "max(oauth_refresh_breaches_total)" }] },
+        { "id": 4, "type": "stat", "title": "W3C DID/VC Verifications", "gridPos": { "h": 4, "w": 6, "x": 18, "y": 0 }, "targets": [{ "expr": "sum(rust_adapter_vc_verifications_total) + sum(rust_adapter_vp_verifications_total)" }] },
+        { "id": 5, "type": "timeseries", "title": "Rust Edge Zero-Copy Cache vs Direct PoP RPS", "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 }, "targets": [{ "expr": "rate(rust_adapter_cache_hits_total[1m])", "legendFormat": "Cache Hits/s" }, { "expr": "rate(rust_adapter_singleflight_coalesced_total[1m])", "legendFormat": "Singleflight/s" }, { "expr": "rate(rust_adapter_pop_direct_total[1m])", "legendFormat": "PoP Direct/s" }] },
+        { "id": 6, "type": "timeseries", "title": "W3C VC Anchored / Revoked & Trusted Issuer Events", "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 }, "targets": [{ "expr": "oauth_vc_anchored_total", "legendFormat": "Anchored" }, { "expr": "oauth_vc_revoked_total", "legendFormat": "Revoked" }, { "expr": "oauth_trusted_issuer_updates_total", "legendFormat": "Trusted Issuer" }] }
+      ]
+    }
+{{- end }}

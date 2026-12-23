@@ -1,0 +1,150 @@
+{{- if .Values.rustAdapter.enabled }}
+{{- $full := include "blockchain-oauth.fullname" . -}}
+{{- $ns := .Release.Namespace -}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $full }}-rust-adapter
+  namespace: {{ $ns }}
+  labels:
+    {{- include "blockchain-oauth.labels" . | nindent 4 }}
+    app.kubernetes.io/component: rust-adapter
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"
+spec:
+  type: {{ .Values.rustAdapter.service.type }}
+  selector:
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: rust-adapter
+  ports:
+    - name: http
+      port: {{ .Values.rustAdapter.service.port }}
+      targetPort: {{ .Values.rustAdapter.port }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $full }}-rust-adapter
+  namespace: {{ $ns }}
+  labels:
+    {{- include "blockchain-oauth.labels" . | nindent 4 }}
+    app.kubernetes.io/component: rust-adapter
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"
+spec:
+  replicas: {{ .Values.rustAdapter.replicas }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: rust-adapter
+  template:
+    metadata:
+      labels:
+        {{- include "blockchain-oauth.labels" . | nindent 8 }}
+        app.kubernetes.io/component: rust-adapter
+    spec:
+      serviceAccountName: {{ $full }}-rust-adapter
+      automountServiceAccountToken: false
+      {{- with .Values.global.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.global.podSecurityContext | nindent 8 }}
+      containers:
+        - name: rust-oauth-adapter
+          image: "{{ .Values.rustAdapter.image.repository }}:{{ .Values.rustAdapter.image.tag }}"
+          imagePullPolicy: {{ .Values.rustAdapter.image.pullPolicy }}
+          command: ["/usr/local/bin/rust-oauth-adapter"]
+          securityContext:
+            {{- toYaml .Values.global.containerSecurityContext | nindent 12 }}
+          env:
+            - name: ADAPTER_HOST
+              value: "0.0.0.0"
+            - name: ADAPTER_PORT
+              value: {{ .Values.rustAdapter.port | quote }}
+            - name: CACHE_MODE
+              value: {{ .Values.rustAdapter.cacheMode | quote }}
+            - name: ALLOW_UNSIGNED_INTERNAL_LOOKUP
+              value: {{ .Values.rustAdapter.allowUnsignedInternalLookup | quote }}
+            - name: MANIFEST_PATH
+              value: "/app/deployments/besu-qbft.json"
+            - name: BESU_RPC_URLS
+              value: {{ include "blockchain-oauth.besuRpcUrls" . | quote }}
+            - name: BESU_WS_URL
+              value: "ws://{{ $full }}-nginx-gateway.{{ $ns }}.svc.cluster.local:8546"
+          ports:
+            - name: http
+              containerPort: {{ .Values.rustAdapter.port }}
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: {{ .Values.rustAdapter.port }}
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: {{ .Values.rustAdapter.port }}
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 3
+          resources:
+            {{- toYaml .Values.rustAdapter.resources | nindent 12 }}
+          volumeMounts:
+            - name: deployments
+              mountPath: /app/deployments
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: deployments
+          configMap:
+            name: {{ .Values.networkConfig.deploymentsConfigMap }}
+        - name: tmp
+          emptyDir:
+            sizeLimit: 32Mi
+{{- if .Values.rustAdapter.autoscaling.enabled }}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ $full }}-rust-adapter-hpa
+  namespace: {{ $ns }}
+  labels:
+    {{- include "blockchain-oauth.labels" . | nindent 4 }}
+    app.kubernetes.io/component: rust-adapter
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: {{ $full }}-rust-adapter
+  minReplicas: {{ .Values.rustAdapter.autoscaling.minReplicas }}
+  maxReplicas: {{ .Values.rustAdapter.autoscaling.maxReplicas }}
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {{ .Values.rustAdapter.autoscaling.targetCPUUtilizationPercentage }}
+{{- end }}
+{{- if .Values.rustAdapter.podDisruptionBudget.enabled }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $full }}-rust-adapter-pdb
+  namespace: {{ $ns }}
+  labels:
+    {{- include "blockchain-oauth.labels" . | nindent 4 }}
+    app.kubernetes.io/component: rust-adapter
+spec:
+  minAvailable: {{ .Values.rustAdapter.podDisruptionBudget.minAvailable }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: rust-adapter
+{{- end }}
+{{- end }}

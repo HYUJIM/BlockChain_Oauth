@@ -1,0 +1,212 @@
+# Production-Hardened Default Values (CIS Kubernetes Benchmark + PSS Restricted)
+# Zero plaintext secrets or private keys are stored in this file.
+
+global:
+  environment: prod
+  imagePullSecrets: []
+  # Common Pod Security Standards (PSS: restricted) defaults
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 10001
+    runAsGroup: 10001
+    fsGroup: 10001
+    fsGroupChangePolicy: OnRootMismatch
+    seccompProfile:
+      type: RuntimeDefault
+  containerSecurityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop:
+        - ALL
+
+# ConfigMap containing genesis.json, static-nodes.json, permissions_config.toml, and deployments/besu-qbft.json
+# Populated out-of-band or via ExternalSecrets / sealed bootstrap Job (ZERO private keys).
+networkConfig:
+  existingConfigMap: blockchain-oauth-network-config
+  deploymentsConfigMap: blockchain-oauth-deployments
+
+# External Secrets Operator (ESO) integration for KMS/Vault secret injection
+externalSecrets:
+  enabled: false
+  secretStoreRef:
+    name: vault-backend
+    kind: ClusterSecretStore
+  refreshInterval: 1h
+  tlsSecretName: blockchain-oauth-tls
+  webhookSecretName: blockchain-oauth-webhook-secret
+  remoteKeys:
+    tlsCertKey: blockchain-oauth/tls/cert
+    tlsKeyKey: blockchain-oauth/tls/key
+    webhookUrlKey: blockchain-oauth/monitor/webhook-url
+    webhookBearerKey: blockchain-oauth/monitor/webhook-bearer
+
+besu:
+  enabled: true
+  replicas: 4 # 4-validator QBFT tolerates f=1 Byzantine/crash fault (3f+1)
+  image:
+    repository: hyperledger/besu
+    tag: "26.12.0"
+    pullPolicy: IfNotPresent
+  chainId: 13370
+  jvmOpts: "-Xmx1024m -XX:+UseG1GC -XX:MaxGCPauseMillis=50"
+  maxActiveRpcConnections: 256
+  # Besu official container runs as UID/GID 1000 (besu)
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    fsGroup: 1000
+    seccompProfile:
+      type: RuntimeDefault
+  containerSecurityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop:
+        - ALL
+  # Per-validator node keys MUST be provided via KMS/CSI/Secret mounted at /opt/besu/keys
+  validatorKeySecretPrefix: besu-validator-key
+  storage:
+    storageClassName: ""
+    size: 20Gi
+  resources:
+    requests:
+      cpu: 500m
+      memory: 1Gi
+    limits:
+      cpu: "2"
+      memory: 2Gi
+  podDisruptionBudget:
+    enabled: true
+    minAvailable: 3 # Preserves QBFT 3/4 quorum during cluster maintenance
+
+nginxGateway:
+  enabled: true
+  replicas: 2
+  image:
+    repository: nginxinc/nginx-unprivileged
+    tag: "1.27-alpine"
+    pullPolicy: IfNotPresent
+  tlsSecretName: blockchain-oauth-tls
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 101
+    runAsGroup: 101
+    fsGroup: 101
+    seccompProfile:
+      type: RuntimeDefault
+  service:
+    type: ClusterIP
+    httpRpcPort: 8545
+    wsRpcPort: 8546
+    httpsPort: 8443
+    wssPort: 8444
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+  podDisruptionBudget:
+    enabled: true
+    minAvailable: 1
+
+rustAdapter:
+  enabled: true
+  replicas: 2
+  image:
+    repository: ghcr.io/hyujim/blockchain-oauth-rust-services
+    tag: "1.0.0"
+    pullPolicy: IfNotPresent
+  port: 8081
+  cacheMode: "block"
+  allowUnsignedInternalLookup: false # AUTH-SEC-6: Always require cryptographic PoP by default
+  service:
+    type: ClusterIP
+    port: 8081
+  resources:
+    requests:
+      cpu: 100m
+      memory: 64Mi
+    limits:
+      cpu: 1000m
+      memory: 256Mi
+  autoscaling:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 8
+    targetCPUUtilizationPercentage: 70
+  podDisruptionBudget:
+    enabled: true
+    minAvailable: 1
+
+rustMonitor:
+  enabled: true
+  replicas: 1
+  image:
+    repository: ghcr.io/hyujim/blockchain-oauth-rust-services
+    tag: "1.0.0"
+    pullPolicy: IfNotPresent
+  port: 9101
+  pollMs: 3000
+  webhookExistingSecret: "" # Secret containing keys `ALERT_WEBHOOK_URL` and optional `ALERT_WEBHOOK_BEARER_TOKEN`
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 300m
+      memory: 128Mi
+
+rustGc:
+  enabled: true
+  schedule: "*/5 * * * *"
+  image:
+    repository: ghcr.io/hyujim/blockchain-oauth-rust-services
+    tag: "1.0.0"
+    pullPolicy: IfNotPresent
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 250m
+      memory: 128Mi
+
+networkPolicy:
+  enabled: true
+  monitoringNamespace: monitoring
+  ingressControllerNamespace: ingress-nginx
+  # Allow rust-security-monitor outbound HTTPS (443) for SIEM/Slack webhook alerts
+  allowMonitorWebhookEgress: true
+  # Block cloud instance metadata IMDS (169.254.169.254/32) at L3/L4 NetworkPolicy level
+  blockCloudMetadataCidr: "169.254.169.254/32"
+
+ingress:
+  enabled: false
+  className: nginx
+  host: oauth.besu.example.com
+  tlsSecretName: blockchain-oauth-ingress-tls
+  annotations:
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/force-ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/limit-rps: "40"
+    nginx.ingress.kubernetes.io/proxy-body-size: "64k"
+
+monitoring:
+  serviceMonitor:
+    enabled: true
+    interval: 10s
+    scrapeTimeout: 5s
+    additionalLabels:
+      release: kube-prometheus-stack
+  prometheusRule:
+    enabled: true
+    additionalLabels:
+      release: kube-prometheus-stack
+  grafanaDashboard:
+    enabled: true
+    sidecarLabel: grafana_dashboard
+    sidecarLabelValue: "1"

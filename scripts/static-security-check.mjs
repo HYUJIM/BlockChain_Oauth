@@ -60,6 +60,7 @@ const coreUpgradeables = [
   "OAuthAuthorizationServer.sol",
   "OnChainIdentityRegistry.sol",
   "OnChainSessionManager.sol",
+  "BesuDidVcRegistry.sol",
 ];
 
 for (const file of solFiles) {
@@ -259,13 +260,27 @@ check(
   /function parseJsonObject/.test(adapterSrc)
 );
 check(
-  "W3C DID Core v1.0, DID Resolution v1, CAIP-10 & W3C VCDM v2.0 implemented across SDK, TS Adapter & Rust Adapter",
+  "W3C DID Core v1.0, DID Resolution v1, CAIP-10, VCDM v2.0, VP v2.0 & Bitstring Status List v1.0 implemented across Besu, SDK, TS & Rust",
   /https:\/\/www\.w3\.org\/ns\/did\/v1/.test(w3cSdkSrc) &&
   /https:\/\/www\.w3\.org\/ns\/credentials\/v2/.test(w3cSdkSrc) &&
+  /BitstringStatusListCredential/.test(w3cSdkSrc) &&
+  /verifyVerifiablePresentation/.test(w3cSdkSrc) &&
   /\/did\//.test(adapterSrc) &&
   /\/w3c\/credentials\/verify/.test(adapterSrc) &&
+  /\/w3c\/presentations\/verify/.test(adapterSrc) &&
+  /\/w3c\/status-list\//.test(adapterSrc) &&
   /\/did\/\{\*did\}/.test(rustAdapterSrc) &&
-  /\/w3c\/credentials\/verify/.test(rustAdapterSrc)
+  /\/w3c\/credentials\/verify/.test(rustAdapterSrc) &&
+  /\/w3c\/presentations\/verify/.test(rustAdapterSrc) &&
+  /\/w3c\/status-list\/\{list_id\}/.test(rustAdapterSrc)
+);
+const besuDidVcSrc = fs.readFileSync(path.join(rootDir, "contracts/w3c/BesuDidVcRegistry.sol"), "utf8");
+check(
+  "BesuDidVcRegistry enforces Guardian emergency revoke, irreversible W3C revocation bits, identity kill-switch & safe service URIs",
+  /function emergencyRevokeTrustedIssuer[\s\S]*?onlyRole\(GUARDIAN_ROLE\)/.test(besuDidVcSrc) &&
+  /revocation_bit_irreversible/.test(besuDidVcSrc) &&
+  /identityRegistry\.isOwnerUsableForIssuedAt/.test(besuDidVcSrc) &&
+  /function _validateServiceUri/.test(besuDidVcSrc)
 );
 check(
   "Zero-copy Singleflight cache, incremental 64-way Rust GC & SDK JSON-RPC batching enabled (PERF-OPT-1/2/3)",
@@ -286,6 +301,67 @@ check("docker-compose.yml: Besu Prometheus metrics enabled", /--metrics-enabled/
 check(
   "docker-compose.yml: Container least-privilege hardening (no-new-privileges + cap_drop ALL) (DOCKER-SEC-1)",
   /no-new-privileges:true/.test(composeSrc) && /cap_drop:\s*\n\s*-\s*ALL/.test(composeSrc)
+);
+check(
+  "docker-compose.yml: Zero mutable :latest image tags & zero hardcoded Grafana admin/Hardhat private key defaults (OPS-SEC-1/2)",
+  !/:latest\b/.test(composeSrc) &&
+  !/GRAFANA_ADMIN_PASSWORD:-admin/.test(composeSrc) &&
+  !/ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80/.test(composeSrc)
+);
+check(
+  "docker-compose.yml: Hardened Prometheus & Grafana (read_only, retention limits, anonymous=false, CSP=true) (OPS-SEC-1/2)",
+  /GF_AUTH_ANONYMOUS_ENABLED:\s*"false"/.test(composeSrc) &&
+  /GF_SECURITY_CONTENT_SECURITY_POLICY:\s*"true"/.test(composeSrc) &&
+  /--storage\.tsdb\.retention\.time=/.test(composeSrc) &&
+  /alerts\.yml/.test(composeSrc)
+);
+const promAlertsSrc = fs.readFileSync(path.join(rootDir, "ops/prometheus/alerts.yml"), "utf8");
+check(
+  "ops/prometheus/alerts.yml: Defines QBFT quorum, Refresh Breach, Account Freeze, Governance & W3C Trusted Issuer alerts (OPS-SEC-3)",
+  /BesuQbftQuorumAtRisk/.test(promAlertsSrc) &&
+  /RefreshTokenReuseBreachDetected/.test(promAlertsSrc) &&
+  /TrustedIssuerAccreditationChanged/.test(promAlertsSrc) &&
+  /OAuthAuthorizationServerPaused/.test(promAlertsSrc)
+);
+
+// Helm & ArgoCD GitOps Security Standards (CIS K8s Benchmark + PSS restricted + Zero-Trust NetworkPolicy)
+const helmValuesSrc = fs.readFileSync(path.join(rootDir, "charts/blockchain-oauth/values.yaml"), "utf8");
+const helmSaSrc = fs.readFileSync(path.join(rootDir, "charts/blockchain-oauth/templates/serviceaccount.yaml"), "utf8");
+const helmNetPolSrc = fs.readFileSync(path.join(rootDir, "charts/blockchain-oauth/templates/networkpolicies.yaml"), "utf8");
+const helmMonSrc = fs.readFileSync(path.join(rootDir, "charts/blockchain-oauth/templates/monitoring.yaml"), "utf8");
+const argoNsSrc = fs.readFileSync(path.join(rootDir, "gitops/argocd/namespace-pss.yaml"), "utf8");
+const argoProjSrc = fs.readFileSync(path.join(rootDir, "gitops/argocd/project.yaml"), "utf8");
+const argoMonSrc = fs.readFileSync(path.join(rootDir, "gitops/argocd/monitoring-stack-app.yaml"), "utf8");
+
+check(
+  "Helm Chart enforces PSS restricted (runAsNonRoot, readOnlyRootFilesystem, drop ALL, RuntimeDefault) & Besu minAvailable=3 PDB (OPS-SEC-4)",
+  /runAsNonRoot:\s*true/.test(helmValuesSrc) &&
+  /allowPrivilegeEscalation:\s*false/.test(helmValuesSrc) &&
+  /readOnlyRootFilesystem:\s*true/.test(helmValuesSrc) &&
+  /type:\s*RuntimeDefault/.test(helmValuesSrc) &&
+  /allowUnsignedInternalLookup:\s*false/.test(helmValuesSrc) &&
+  /minAvailable:\s*3/.test(helmValuesSrc) &&
+  /automountServiceAccountToken:\s*false/.test(helmSaSrc)
+);
+check(
+  "Helm Chart enforces Zero-Trust Default-Deny NetworkPolicy & blocks Cloud IMDS 169.254.169.254/32 (OPS-SEC-4)",
+  /default-deny-all/.test(helmNetPolSrc) &&
+  /blockCloudMetadataCidr/.test(helmNetPolSrc) &&
+  /169\.254\.169\.254\/32/.test(helmValuesSrc)
+);
+check(
+  "Helm Chart provisions Prometheus ServiceMonitor, PrometheusRule & Grafana sidecar Dashboard ConfigMap (OPS-SEC-4)",
+  /kind:\s*ServiceMonitor/.test(helmMonSrc) &&
+  /kind:\s*PrometheusRule/.test(helmMonSrc) &&
+  /grafana_dashboard/.test(helmValuesSrc)
+);
+check(
+  "ArgoCD GitOps enforces PSS restricted namespaces, least-privilege AppProject (blocks raw Secret/RoleBinding) & hardened Grafana existingSecret (OPS-SEC-4)",
+  /pod-security\.kubernetes\.io\/enforce:\s*restricted/.test(argoNsSrc) &&
+  /namespaceResourceBlacklist/.test(argoProjSrc) &&
+  /kind:\s*Secret/.test(argoProjSrc) &&
+  /existingSecret:\s*grafana-admin-credentials/.test(argoMonSrc) &&
+  /enableAdminAPI:\s*false/.test(argoMonSrc)
 );
 check(
   "docker-compose.yml: All 4 validators expose WS RPC for 4-node WS HA (INFRA-SEC-1)",

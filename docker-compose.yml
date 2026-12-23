@@ -1,5 +1,5 @@
 x-besu-common: &besu-common
-  image: ${BESU_IMAGE:-hyperledger/besu:latest}
+  image: ${BESU_IMAGE:-hyperledger/besu:26.12.0}
   restart: unless-stopped
   security_opt:
     - no-new-privileges:true
@@ -176,7 +176,7 @@ services:
 
   # ── Edge HTTPS/TLS + HA + Rate-Limiting RPC & Strict-CSP Dashboard Gateway ──
   rpc-gateway:
-    image: nginx:alpine
+    image: nginx:1.27-alpine
     container_name: besu-rpc-gateway
     restart: unless-stopped
     security_opt:
@@ -216,45 +216,82 @@ services:
       besu_qbft_net:
         ipv4_address: 172.28.0.10
 
-  # ── Optional Observability Stack (`docker compose --profile monitoring up -d`) ──
+  # ── Optional Hardened Observability Stack (`docker compose --profile monitoring up -d`) ──
   prometheus:
     profiles: ["monitoring"]
-    image: prom/prometheus:latest
+    image: prom/prometheus:v3.2.1
     container_name: besu-oauth-prometheus
     restart: unless-stopped
+    read_only: true
     security_opt:
       - no-new-privileges:true
     cap_drop:
       - ALL
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=15d
+      - --storage.tsdb.retention.size=2GB
+      - --web.listen-address=0.0.0.0:9090
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    tmpfs:
+      - /tmp
     volumes:
       - ./ops/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./ops/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheus_data:/prometheus
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:9090/-/healthy || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
     ports:
-      - "127.0.0.1:9090:9090"
+      - "127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"
     networks:
       besu_qbft_net:
         ipv4_address: 172.28.0.30
 
   grafana:
     profiles: ["monitoring"]
-    image: grafana/grafana:latest
+    image: grafana/grafana:11.5.2
     container_name: besu-oauth-grafana
     restart: unless-stopped
+    read_only: true
     security_opt:
       - no-new-privileges:true
     cap_drop:
       - ALL
     depends_on:
-      - prometheus
+      prometheus:
+        condition: service_healthy
     environment:
-      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
-      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      # OPS-SEC-1: Zero hardcoded weak default password; provide GRAFANA_ADMIN_PASSWORD in `.env`
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-oauth-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-}
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
       GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_SECURITY_DISABLE_GRAVATAR: "true"
+      GF_SECURITY_COOKIE_SAMESITE: "strict"
+      GF_SECURITY_CONTENT_SECURITY_POLICY: "true"
+      GF_SECURITY_X_CONTENT_TYPE_OPTIONS: "true"
+      GF_SECURITY_ALLOW_EMBEDDING: "false"
+      GF_SNAPSHOTS_EXTERNAL_ENABLED: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+    tmpfs:
+      - /tmp
+      - /var/lib/grafana
+      - /var/log/grafana
     volumes:
       - ./ops/grafana/provisioning:/etc/grafana/provisioning:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/api/health || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
     ports:
-      - "127.0.0.1:3000:3000"
+      - "127.0.0.1:${GRAFANA_PORT:-3000}:3000"
     networks:
       besu_qbft_net:
         ipv4_address: 172.28.0.31
@@ -275,7 +312,8 @@ services:
     environment:
       BESU_RPC_URL: http://172.28.0.10:8545
       DEPLOY_MODE: ${DEPLOY_MODE:-dev}
-      DEPLOYER_PRIVATE_KEY: ${DEPLOYER_PRIVATE_KEY:-0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80}
+      # OPS-SEC-1: Never hardcode private key fallback inside docker-compose.yml
+      DEPLOYER_PRIVATE_KEY: ${DEPLOYER_PRIVATE_KEY:-}
     volumes:
       - ./deployments:/app/deployments
       - ./dashboard:/app/dashboard
@@ -283,6 +321,9 @@ services:
     networks:
       besu_qbft_net:
         ipv4_address: 172.28.0.20
+
+volumes:
+  prometheus_data:
 
 networks:
   besu_qbft_net:

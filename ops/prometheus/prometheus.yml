@@ -1,8 +1,20 @@
 global:
   scrape_interval: 5s
   evaluation_interval: 5s
+  external_labels:
+    cluster: "besu-qbft-oauth2"
+    environment: "local"
+
+rule_files:
+  - /etc/prometheus/alerts.yml
 
 scrape_configs:
+  - job_name: "prometheus"
+    metrics_path: /metrics
+    static_configs:
+      - targets:
+          - "127.0.0.1:9090"
+
   - job_name: "besu-qbft-validators"
     metrics_path: /metrics
     static_configs:
@@ -14,10 +26,26 @@ scrape_configs:
         labels:
           cluster: "besu-qbft-oauth2"
 
-  - job_name: "oauth-security-monitor"
+  - job_name: "rust-oauth-adapter"
+    metrics_path: /metrics
+    static_configs:
+      - targets:
+          - "host.docker.internal:8081"
+        labels:
+          service: "rust-oidc-oauth-w3c-gateway"
+
+  - job_name: "rust-security-monitor"
+    metrics_path: /metrics
+    static_configs:
+      - targets:
+          - "host.docker.internal:9101"
+        labels:
+          service: "rust-onchain-security-monitor"
+
+  - job_name: "oauth-security-monitor-ts"
     metrics_path: /metrics
     static_configs:
       - targets:
           - "host.docker.internal:9100"
         labels:
-          service: "onchain-oauth2-monitor"
+          service: "ts-onchain-security-monitor"

@@ -16,7 +16,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 NETWORK_DIR="$ROOT_DIR/network"
-BESU_IMAGE="${BESU_IMAGE:-hyperledger/besu:latest}"
+BESU_IMAGE="${BESU_IMAGE:-hyperledger/besu:26.12.0}"
 
 DEPLOY_MODE="${DEPLOY_MODE:-dev}"
 FORCE_RESET="false"

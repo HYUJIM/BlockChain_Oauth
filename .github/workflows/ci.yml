@@ -201,6 +201,23 @@ jobs:
             | grep -q "200 OK"
           echo "[OK] HTTPS Strict-CSP, HTTPS RPC, and Besu Prometheus metrics verified."
 
+      - name: Validate Helm Chart, ArgoCD GitOps & Prometheus Alert Rules
+        if: matrix.os == 'ubuntu-24.04'
+        run: |
+          set -euo pipefail
+          docker run --rm -v "$(pwd)/charts/blockchain-oauth:/chart:ro" alpine/helm:3.17.1 lint /chart --strict
+          docker run --rm -v "$(pwd)/charts/blockchain-oauth:/chart:ro" alpine/helm:3.17.1 lint /chart -f /chart/values-dev.yaml --strict
+          docker run --rm -v "$(pwd)/charts/blockchain-oauth:/chart:ro" alpine/helm:3.17.1 lint /chart -f /chart/values-prod.yaml --strict
+          docker run --rm -v "$(pwd)/charts/blockchain-oauth:/chart:ro" alpine/helm:3.17.1 template blockchain-oauth-prod /chart -n blockchain-oauth-prod -f /chart/values-prod.yaml >/dev/null
+          docker run --rm --entrypoint promtool \
+            -v "$(pwd)/ops/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro" \
+            -v "$(pwd)/ops/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro" \
+            prom/prometheus:v3.2.1 check config /etc/prometheus/prometheus.yml
+          docker run --rm --entrypoint promtool \
+            -v "$(pwd)/ops/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro" \
+            prom/prometheus:v3.2.1 check rules /etc/prometheus/alerts.yml
+          echo "[OK] Helm chart (base/dev/prod), rendered K8s manifests, and Prometheus config/alerts verified."
+
       - name: Cross-distro live TLS 1.3 & RPC client smoke (Rocky Linux 9 & Kali Linux)
         if: matrix.os == 'ubuntu-24.04'
         run: |

@@ -1,0 +1,45 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: blockchain-oauth-prod
+  namespace: argocd
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: blockchain-oauth
+  source:
+    repoURL: https://github.com/HYUJIM/BlockChain_Oauth.git
+    # Pin production GitOps to an immutable signed Git release tag (update via reviewed PR)
+    targetRevision: v1.0.0
+    path: charts/blockchain-oauth
+    helm:
+      releaseName: blockchain-oauth-prod
+      valueFiles:
+        - values.yaml
+        - values-prod.yaml
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: blockchain-oauth-prod
+  ignoreDifferences:
+    - group: apps
+      kind: StatefulSet
+      jqPathExpressions:
+        - .spec.volumeClaimTemplates[].apiVersion
+        - .spec.volumeClaimTemplates[].kind
+  syncPolicy:
+    automated:
+      prune: false # Require explicit human review before pruning stateful validator resources in prod
+      selfHeal: true
+      allowEmpty: false
+    syncOptions:
+      - CreateNamespace=false
+      - ServerSideApply=true
+      - ApplyOutOfSyncOnly=true
+      - RespectIgnoreDifferences=true
+      - PruneLast=true
+    retry:
+      limit: 3
+      backoff:
+        duration: 10s
+        factor: 2
+        maxDuration: 5m

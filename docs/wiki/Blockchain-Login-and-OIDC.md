@@ -14,9 +14,12 @@ Every registered user receives:
   - `did:besu:13370:handle:<handle>` (Human-readable handle resolution)
   - `did:besu:13370:id:0x<bytes32>` (Immutable identity record ID resolution)
   - Includes live **RFC 7517 `JsonWebKey2020` (`kty: "EC", crv: "P-256"`)** entries for all active FIDO2 Passkeys, service endpoints, and W3C DID Core §7.1.2 `didDocumentMetadata.deactivated: true` upon account freeze or GDPR deactivation.
-- **W3C Verifiable Credentials Data Model v2.0 (`https://www.w3.org/ns/credentials/v2`)**:
-  - `issueOnChainVerifiableCredential()` mints EIP-712 signed JSON-LD credentials (`EthereumEip712Signature2021`) anchored to `OnChainIdentityRegistryStatus2026`.
-  - `verifyOnChainVerifiableCredential()` and `POST /w3c/credentials/verify` verify JSON-LD context, validity window (`validFrom` / `validUntil`), EIP-712 issuer proof, and **live zero-gas on-chain revocation/freeze status** (`isOwnerUsableForIssuedAt`) for both issuer and subject.
+- **W3C Verifiable Credentials Data Model v2.0 (`https://www.w3.org/ns/credentials/v2`), Bitstring Status List v1.0 & Verifiable Presentations v2.0 (`BesuDidVcRegistry.sol`)**:
+  - `BesuDidVcRegistry` (UUPS proxy governed by `OAuthTimelock` + `GUARDIAN_ROLE`) stores zero-PII on-chain DID Core extensions (custom `VerificationMethod` multikeys + `ServiceEndpoint`s), **Trusted Issuer accreditations**, **packed 256-bit W3C Bitstring Status Lists** (irreversible revocation bits), and **zero-PII `credentialHash` anchors** with suspension/reinstatement/revocation lifecycle.
+  - `issueOnChainVerifiableCredential({ anchorOnChain: true, statusListId, statusListIndex })` mints & anchors EIP-712 signed JSON-LD credentials (`EthereumEip712Signature2021`).
+  - `verifyOnChainVerifiableCredential()` & `POST /w3c/credentials/verify` verify JSON-LD context, validity window, EIP-712 proof, live `OnChainIdentityRegistry` status, AND live `BesuDidVcRegistry.verifyCredentialAnchor()` (anchor, revocation, suspension, Bitstring bit, Trusted Issuer accreditation).
+  - `createVerifiablePresentation()` / `verifyVerifiablePresentation()` & `POST /w3c/presentations/verify` verify W3C Verifiable Presentations bound to verifier `challenge` + `domain` + holder binding.
+  - `GET /w3c/status-list/<listId>` (TS & Rust gateways) synthesizes live GZIP + multibase `u` Base64URL W3C `BitstringStatusListCredential` documents directly from Hyperledger Besu state.
 - **Bitmask RBAC Roles** (`ROLE_USER = 1 << 0`, `ROLE_OPERATOR = 1 << 1`, `ROLE_AUDITOR = 1 << 2`, `ROLE_ADMIN = 1 << 3`, extensible up to 256 roles) evaluated live with zero gas on every session check
 - **Zero-PII Metadata**: Only `bytes32 metadataHash` and an encrypted off-chain URI pointer (`ipfs://...` or `https://...`) are stored on-chain
 - **Production Registration Policy**: `openIdentityRegistration` defaults to `false` when `DEPLOY_MODE=prod` (preventing zero-gas handle squatting; admins provision identities via `provisionIdentity`).

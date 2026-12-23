@@ -30,6 +30,7 @@ const CONTRACTS = [
   ["governance/OAuthProxy.sol", "OAuthProxy"],
   ["resource/OAuthResourceGuard.sol", "OAuthResourceGuard"],
   ["resource/SampleResourceVault.sol", "SampleResourceVault"],
+  ["w3c/BesuDidVcRegistry.sol", "BesuDidVcRegistry"],
 ];
 
 // Clean previous outputs
