@@ -75,8 +75,9 @@ cp .env.example .env
 
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml)에서 `main` 대상 PR 및 푸시마다 아래 2계층 자동 검증을 수행합니다.
 
-1. **멀티 리눅스 배포판 매트릭스 (`linux-distro-matrix`)**: **Ubuntu 22.04 LTS**, **Ubuntu 24.04 LTS**, **Debian 12 (Bookworm)**, **Kali Linux (Rolling)**, **Rocky Linux 9 (RHEL 9)** 공식 컨테이너에서 셸 스크립트 구문·네이티브 OpenSSL ECDSA P-256 TLS 인증서 생성·평문/AES-256-CBC PBKDF2 암호화 제로키 백업 및 복호화·Solidity `0.8.28` 컴파일·TypeScript 타입체크·211항목 정적 보안 감사·29개 단위/거버넌스/레드팀/W3C 표준/75회 퍼징 전수 실행
+1. **멀티 리눅스 배포판 매트릭스 (`linux-distro-matrix`)**: **Ubuntu 22.04 LTS**, **Ubuntu 24.04 LTS**, **Debian 12 (Bookworm)**, **Kali Linux (Rolling)**, **Rocky Linux 9 (RHEL 9)** 공식 컨테이너에서 셸 스크립트 구문·네이티브 OpenSSL ECDSA P-256 TLS 인증서 생성·평문/AES-256-CBC PBKDF2 암호화 제로키 백업 및 복호화·Solidity `0.8.28` 컴파일·TypeScript 타입체크·213항목 정적 보안 감사·29개 단위/거버넌스/레드팀/W3C 표준/75회 퍼징 전수 실행
 2. **라이브 4노드 Besu QBFT + HA/BFT E2E (`live-besu-e2e-linux`)**: Ubuntu 22.04 / 24.04 호스트에서 원클릭 부트스트랩(Osaka EIP-7951 네이티브 P-256 프리컴파일 + 최소 권한 컨테이너), 비루트 Linux 권한 호환성, 9/9 라이브 E2E(WS CSWSH 403, `Origin: null` 403, EIP-7951 가스 검증, Primary `validator-1` 중단 HA/BFT 장애조치 포함), Rocky 9/Kali 라이브 TLS 1.3·RPC 연동, CLI 데모, 실시간 보안 모니터·GC·백업, Rust 3종 바이너리(`rust-oauth-adapter`, `rust-security-monitor`, `rust-storage-gc`) 라이브 검증, `DEPLOY_MODE=prod` 제로 테스트 계정 제네시스 검증
+3. **공급망 & 취약점 자동 보안 게이트 (`security-supply-chain-scan`)**: PR마다 `npm audit --omit=dev --audit-level=high`, `cargo test --locked`(SSRF·DNS Rebinding 단위 테스트), `Trivy`(CVE·시크릿·Helm/Docker IaC `HIGH/CRITICAL` 0건 강제) 전수 검증
 
 ---
 

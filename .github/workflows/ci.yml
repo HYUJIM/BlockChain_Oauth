@@ -293,3 +293,34 @@ jobs:
       - name: Cleanup Docker stack
         if: always()
         run: docker compose down -v || true
+
+  # ── Job 3: Supply-Chain, Rust Unit, Secret & IaC Vulnerability Gate (FINAL-SEC-6) ──
+  security-supply-chain-scan:
+    name: "Security & Supply-Chain Gate (Trivy + npm audit + Rust tests)"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js 22 LTS
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Verify production npm dependencies (0 HIGH/CRITICAL CVEs)
+        run: npm audit --omit=dev --audit-level=high
+
+      - name: Run Rust unit tests (SSRF & DNS Rebinding guards)
+        run: cargo test --locked --manifest-path rust-services/Cargo.toml
+
+      - name: Run Trivy CVE, Secret & Helm/Docker IaC Security Scan
+        run: |
+          docker run --rm -v "$(pwd):/work:ro" -w /work aquasec/trivy:0.59.1 fs \
+            --scanners vuln,secret,misconfig \
+            --helm-kube-version 1.31.0 \
+            --severity HIGH,CRITICAL \
+            --exit-code 1 \
+            --skip-dirs node_modules,artifacts,rust-services/target,network,deployments,backups,cache,typechain-types,gateway/certs \
+            .

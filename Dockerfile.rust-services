@@ -40,4 +40,7 @@ ENV ADAPTER_HOST=0.0.0.0 \
 
 EXPOSE 8081 9101
 
+HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
+  CMD bash -c 'exec 3<>/dev/tcp/127.0.0.1/${ADAPTER_PORT:-8081} && printf "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n" >&3 && grep -q "200 OK" <&3'
+
 ENTRYPOINT ["/usr/local/bin/rust-oauth-adapter"]

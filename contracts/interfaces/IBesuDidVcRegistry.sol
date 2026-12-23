@@ -195,6 +195,7 @@ interface IBesuDidVcRegistry {
 
     function getStatusList(bytes32 listId) external view returns (StatusListView memory);
     function getStatusBit(bytes32 listId, uint32 index) external view returns (bool);
+    function isStatusSlotAllocated(bytes32 listId, uint32 index) external view returns (bool);
     function getStatusListWords(
         bytes32 listId,
         uint32 startWord,

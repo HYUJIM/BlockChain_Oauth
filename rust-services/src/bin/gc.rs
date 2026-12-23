@@ -3,7 +3,7 @@ use alloy_rlp::{Encodable, Header};
 use alloy_sol_types::SolCall;
 use blockchain_oauth_rust_services::{
     keccak256_str, load_manifest, parse_address, parse_b256, parse_hex_u64, resolve_rpc_urls,
-    IBesuDidVcRegistryView, IOAuthAuthorizationServerView, IOAuthTokenManagerView,
+    shutdown_signal, IBesuDidVcRegistryView, IOAuthAuthorizationServerView, IOAuthTokenManagerView,
     IOnChainSessionManagerView, RpcClient,
 };
 use futures_util::future::join_all;
@@ -16,6 +16,8 @@ const BATCH_SIZE: usize = 50;
 const EVAL_CONCURRENCY: usize = 64;
 const LOG_CHUNK_SIZE: u64 = 2000;
 const GC_TX_GAS_LIMIT: u64 = 6_000_000;
+/// FINAL-SEC-4: Hard memory ceiling per tracked pending set in long-running GC daemon mode.
+const MAX_TRACKED_PENDING: usize = 50_000;
 
 /// PERF-OPT-2: Incremental block cursor + active pending set tracker.
 /// Eliminates O(genesis..head) full-chain `eth_getLogs` rescans across periodic daemon sweeps.
@@ -197,29 +199,39 @@ async fn run_gc_sweep(
         )?;
 
         for log in auth_logs {
-            if let Some(id) = log.topics.get(1).and_then(|t| parse_b256(t).ok()) {
-                state.pending_auth_codes.insert(id);
+            if state.pending_auth_codes.len() < MAX_TRACKED_PENDING {
+                if let Some(id) = log.topics.get(1).and_then(|t| parse_b256(t).ok()) {
+                    state.pending_auth_codes.insert(id);
+                }
             }
         }
         for log in dev_logs {
-            if let Some(id) = log.topics.get(1).and_then(|t| parse_b256(t).ok()) {
-                state.pending_device_codes.insert(id);
+            if state.pending_device_codes.len() < MAX_TRACKED_PENDING {
+                if let Some(id) = log.topics.get(1).and_then(|t| parse_b256(t).ok()) {
+                    state.pending_device_codes.insert(id);
+                }
             }
         }
         for log in commit_logs {
-            if let Some(id) = log.topics.get(1).and_then(|t| parse_b256(t).ok()) {
-                let c_blk = parse_hex_u64(&log.block_number).unwrap_or(to_block);
-                state.pending_commits.entry(id).or_insert(c_blk);
+            if state.pending_commits.len() < MAX_TRACKED_PENDING {
+                if let Some(id) = log.topics.get(1).and_then(|t| parse_b256(t).ok()) {
+                    let c_blk = parse_hex_u64(&log.block_number).unwrap_or(to_block);
+                    state.pending_commits.entry(id).or_insert(c_blk);
+                }
             }
         }
         for log in tok_logs {
-            if let Some(id) = log.topics.get(1).and_then(|t| parse_b256(t).ok()) {
-                state.pending_tokens.insert(id);
+            if state.pending_tokens.len() < MAX_TRACKED_PENDING {
+                if let Some(id) = log.topics.get(1).and_then(|t| parse_b256(t).ok()) {
+                    state.pending_tokens.insert(id);
+                }
             }
         }
         for log in sess_logs {
-            if let Some(id) = log.topics.get(1).and_then(|t| parse_b256(t).ok()) {
-                state.pending_sessions.insert(id);
+            if state.pending_sessions.len() < MAX_TRACKED_PENDING {
+                if let Some(id) = log.topics.get(1).and_then(|t| parse_b256(t).ok()) {
+                    state.pending_sessions.insert(id);
+                }
             }
         }
         if let Some(did_vc_str) = did_vc_registry_str {
@@ -230,8 +242,10 @@ async fn run_gc_sweep(
                 .get_logs_filtered_chunked(did_vc_str, &t_cred, from_block, to_block, LOG_CHUNK_SIZE)
                 .await?;
             for log in cred_logs {
-                if let Some(id) = log.topics.get(1).and_then(|t| parse_b256(t).ok()) {
-                    state.pending_credentials.insert(id);
+                if state.pending_credentials.len() < MAX_TRACKED_PENDING {
+                    if let Some(id) = log.topics.get(1).and_then(|t| parse_b256(t).ok()) {
+                        state.pending_credentials.insert(id);
+                    }
                 }
             }
         }
@@ -592,29 +606,38 @@ async fn main() {
         return;
     }
 
-    println!("[rust-storage-gc] Scheduled incremental sweeps every {interval_secs}s...");
+    println!("[rust-storage-gc] Scheduled incremental sweeps every {interval_secs}s (graceful SIGTERM enabled)...");
     let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
     ticker.tick().await;
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
     loop {
-        ticker.tick().await;
-        if let Err(e) = run_gc_sweep(
-            &mut gc_state,
-            &rpc,
-            &signing_key,
-            pruner_addr,
-            chain_id,
-            &manifest.contracts.OAuthAuthorizationServer,
-            &manifest.contracts.OAuthTokenManager,
-            &manifest.contracts.OnChainSessionManager,
-            manifest.contracts.BesuDidVcRegistry.as_deref(),
-            auth_server,
-            token_manager,
-            session_manager,
-            did_vc_registry,
-        )
-        .await
-        {
-            eprintln!("[rust-storage-gc] Sweep error: {e}");
+        tokio::select! {
+            _ = &mut shutdown => {
+                println!("[rust-storage-gc] Received shutdown signal; exiting cleanly.");
+                break;
+            }
+            _ = ticker.tick() => {
+                if let Err(e) = run_gc_sweep(
+                    &mut gc_state,
+                    &rpc,
+                    &signing_key,
+                    pruner_addr,
+                    chain_id,
+                    &manifest.contracts.OAuthAuthorizationServer,
+                    &manifest.contracts.OAuthTokenManager,
+                    &manifest.contracts.OnChainSessionManager,
+                    manifest.contracts.BesuDidVcRegistry.as_deref(),
+                    auth_server,
+                    token_manager,
+                    session_manager,
+                    did_vc_registry,
+                )
+                .await
+                {
+                    eprintln!("[rust-storage-gc] Sweep error: {e}");
+                }
+            }
         }
     }
 }

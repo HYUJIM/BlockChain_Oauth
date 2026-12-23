@@ -189,6 +189,16 @@ fn err_json(status: StatusCode, code: &str, desc: impl Into<String>) -> Response
     )
 }
 
+/// FINAL-SEC-3: Log internal RPC/ABI errors server-side only; never expose internal Besu IPs or URLs to HTTP callers!
+fn internal_err(ctx: &str, detail: impl std::fmt::Display) -> Response {
+    eprintln!("[rust-oauth-adapter] [{ctx}] internal error: {detail}");
+    err_json(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "server_error",
+        "Internal upstream verification error",
+    )
+}
+
 // Pure-Rust Howard Hinnant civil calendar UTC ISO-8601 formatter & parser (zero external date crates)
 fn unix_to_iso8601(secs: u64) -> String {
     let days = (secs / 86_400) as i64;
@@ -397,7 +407,7 @@ async fn handle_discovery(State(state): State<Arc<AppState>>) -> Response {
 
     match res {
         Ok((status, body)) => json_bytes_response(status, body),
-        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e),
+        Err(e) => internal_err("discovery", e),
     }
 }
 
@@ -764,7 +774,7 @@ async fn handle_resolve_did(
 
     match res {
         Ok((status, body)) => bytes_response(status, body, W3C_DID_RESOLUTION_CT),
-        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e),
+        Err(e) => internal_err("did_resolve", e),
     }
 }
 
@@ -1049,7 +1059,7 @@ async fn handle_verify_vc(State(state): State<Arc<AppState>>, body: AxumBytes) -
 
     match verify_vc_internal(&state, vc, req_anchored, req_trusted).await {
         Ok(val) => json_val(StatusCode::OK, val),
-        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e),
+        Err(e) => internal_err("verify_vc", e),
     }
 }
 
@@ -1118,7 +1128,7 @@ async fn handle_verify_vp(State(state): State<Arc<AppState>>, body: AxumBytes) -
     };
     let now_ts = match state.cached_block_timestamp().await {
         Ok(v) => v,
-        Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e),
+        Err(e) => return internal_err("verify_vp_ts", e),
     };
     if now_ts >= valid_until {
         return json_val(StatusCode::OK, json!({ "verified": false, "reason": "vp_expired" }));
@@ -1222,7 +1232,7 @@ async fn handle_verify_vp(State(state): State<Arc<AppState>>, body: AxumBytes) -
                     return json_val(StatusCode::OK, json!({ "verified": false, "reason": "vp_holder_subject_mismatch" }));
                 }
             }
-            Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e),
+            Err(e) => return internal_err("verify_vp_vc", e),
         }
     }
 
@@ -1343,7 +1353,7 @@ async fn handle_status_list(
             bytes_response(status, body, "application/vc+ld+json; charset=utf-8")
         }
         Ok((status, body)) => json_bytes_response(status, body),
-        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e),
+        Err(e) => internal_err("status_list", e),
     }
 }
 
@@ -1426,7 +1436,7 @@ async fn handle_introspect(
 
     match res {
         Ok((status, body)) => json_bytes_response(status, body),
-        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e),
+        Err(e) => internal_err("introspect", e),
     }
 }
 
@@ -1477,9 +1487,9 @@ async fn handle_verify_pop(State(state): State<Arc<AppState>>, body: AxumBytes) 
                     "client_id": format!("{:?}", decoded.clientId)
                 }),
             ),
-            Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "server_error", format!("ABI decode verifyPopView: {e}")),
+            Err(e) => internal_err("verify_pop_abi", e),
         },
-        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e),
+        Err(e) => internal_err("verify_pop_rpc", e),
     }
 }
 
@@ -1558,9 +1568,9 @@ async fn handle_userinfo(
                         let (status, val) = format_oidc_claims(&state, res.claims);
                         json_val(status, val)
                     }
-                    Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "server_error", format!("ABI decode atomic OAuth PoP claims: {e}")),
+                    Err(e) => internal_err("userinfo_oauth_abi", e),
                 },
-                Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e),
+                Err(e) => internal_err("userinfo_oauth_rpc", e),
             };
         } else if pop_val.get("sessionId").is_some() {
             let pop = match decode_session_pop(pop_val) {
@@ -1587,9 +1597,9 @@ async fn handle_userinfo(
                         let (status, val) = format_oidc_claims(&state, res.claims);
                         json_val(status, val)
                     }
-                    Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "server_error", format!("ABI decode atomic Session PoP claims: {e}")),
+                    Err(e) => internal_err("userinfo_session_abi", e),
                 },
-                Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e),
+                Err(e) => internal_err("userinfo_session_rpc", e),
             };
         }
         return err_json(
@@ -1649,9 +1659,9 @@ async fn handle_verify_session(State(state): State<Arc<AppState>>, body: AxumByt
                         "roles": d.roles.to_string()
                     }),
                 ),
-                Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "server_error", format!("ABI decode verifySessionPopView: {e}")),
+                Err(e) => internal_err("verify_session_pop_abi", e),
             },
-            Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e),
+            Err(e) => internal_err("verify_session_pop_rpc", e),
         };
     }
 
@@ -1709,7 +1719,7 @@ async fn handle_verify_session(State(state): State<Arc<AppState>>, body: AxumByt
 
     match res {
         Ok((status, body)) => json_bytes_response(status, body),
-        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e),
+        Err(e) => internal_err("verify_session_unsigned", e),
     }
 }
 

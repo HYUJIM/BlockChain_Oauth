@@ -10,11 +10,15 @@ use blockchain_oauth_rust_services::{
     keccak256_str, load_manifest, parse_address, parse_hex_u64, resolve_rpc_urls, shutdown_signal,
     IOAuthAuthorizationServerView, RpcClient,
 };
-use reqwest::{redirect::Policy, Client, Url};
+use reqwest::{
+    dns::{Addrs, Name, Resolve, Resolving},
+    redirect::Policy,
+    Client, Url,
+};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs::OpenOptions;
-use std::io::Write;
+use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -230,6 +234,59 @@ fn validate_webhook_url_with_opts(url: &str, allow_private: bool) -> Result<(), 
     Ok(())
 }
 
+fn is_allowed_webhook_ip(ip: IpAddr, allow_private: bool, is_loopback_host: bool) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            if v4.is_loopback() {
+                return is_loopback_host;
+            }
+            !is_forbidden_ipv4(v4, allow_private)
+        }
+        IpAddr::V6(v6) => !is_forbidden_ipv6(v6, allow_private),
+    }
+}
+
+/// FINAL-SEC-2: Connect-time DNS Rebinding SSRF guard.
+/// Intercepts every outbound webhook DNS resolution and rejects any resolved IP targeting
+/// Cloud IMDS (169.254/16), RFC1918, CGNAT, IPv6 ULA/link-local, or unauthorized loopback BEFORE TCP SYN.
+struct SsrfSafeDnsResolver {
+    allow_private: bool,
+}
+
+impl Resolve for SsrfSafeDnsResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_string();
+        let allow_private = self.allow_private;
+        Box::pin(async move {
+            let host_lower = host.to_ascii_lowercase();
+            let is_loopback_host = host_lower == "localhost" || host_lower == "127.0.0.1";
+            let resolved: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
+                .collect();
+            if resolved.is_empty() {
+                return Err(Box::new(io::Error::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    format!("DNS resolution returned zero addresses for '{host}'"),
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            for addr in &resolved {
+                if !is_allowed_webhook_ip(addr.ip(), allow_private, is_loopback_host) {
+                    return Err(Box::new(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "SSRF DNS rebinding blocked: webhook host '{host}' resolved to forbidden IP {}",
+                            addr.ip()
+                        ),
+                    )) as Box<dyn std::error::Error + Send + Sync>);
+                }
+            }
+            let iter: Addrs = Box::new(resolved.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
 fn validate_webhook_url(url: &str) -> Result<(), String> {
     let allow_private = std::env::var("ALLOW_PRIVATE_WEBHOOK")
         .map(|v| v == "true")
@@ -295,9 +352,15 @@ async fn main() {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    // DEEP-SEC-4: Disable HTTP 3xx redirect following to block redirect-based SSRF to IMDS/internal hosts!
+    let allow_private_webhook = std::env::var("ALLOW_PRIVATE_WEBHOOK")
+        .map(|v| v == "true")
+        .unwrap_or(false);
+    // DEEP-SEC-4 + FINAL-SEC-2: Disable HTTP 3xx redirects AND enforce connect-time DNS Rebinding SSRF guard!
     let webhook_http = Client::builder()
         .redirect(Policy::none())
+        .dns_resolver(Arc::new(SsrfSafeDnsResolver {
+            allow_private: allow_private_webhook,
+        }))
         .timeout(Duration::from_secs(5))
         .build()
         .expect("Failed to init webhook HTTP client");
@@ -522,7 +585,8 @@ async fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::validate_webhook_url_with_opts;
+    use super::{is_allowed_webhook_ip, validate_webhook_url_with_opts};
+    use std::net::IpAddr;
 
     #[test]
     fn webhook_ssrf_guard_blocks_imds_and_rfc1918() {
@@ -544,5 +608,24 @@ mod tests {
         // Private RFC1918 allowed ONLY when explicitly opted in, while IMDS stays permanently blocked!
         assert!(validate_webhook_url_with_opts("https://10.0.0.5/hook", true).is_ok());
         assert!(validate_webhook_url_with_opts("https://169.254.169.254/latest", true).is_err());
+    }
+
+    #[test]
+    fn dns_rebinding_ip_filter_blocks_rebound_hostnames() {
+        let public_ip: IpAddr = "1.1.1.1".parse().unwrap();
+        let loopback_ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let imds_ip: IpAddr = "169.254.169.254".parse().unwrap();
+        let rfc1918_ip: IpAddr = "10.0.0.9".parse().unwrap();
+        let mapped_imds: IpAddr = "::ffff:169.254.169.254".parse().unwrap();
+
+        assert!(is_allowed_webhook_ip(public_ip, false, false));
+        // A remote hostname like rebind.evil.com resolving to 127.0.0.1 MUST be rejected!
+        assert!(!is_allowed_webhook_ip(loopback_ip, false, false));
+        assert!(is_allowed_webhook_ip(loopback_ip, false, true));
+        assert!(!is_allowed_webhook_ip(imds_ip, false, false));
+        assert!(!is_allowed_webhook_ip(imds_ip, true, false));
+        assert!(!is_allowed_webhook_ip(rfc1918_ip, false, false));
+        assert!(is_allowed_webhook_ip(rfc1918_ip, true, false));
+        assert!(!is_allowed_webhook_ip(mapped_imds, true, false));
     }
 }
